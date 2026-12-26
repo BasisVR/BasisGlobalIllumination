@@ -254,6 +254,35 @@ float4 BasisGICompositeUnknownSurface(float2 uv)
     return float4(lerp(float3(1.0, 1.0, 1.0), obscurance + indirect, unknown), 1.0);
 }
 
+TEXTURE2D_X(_BasisGIDrawnLight);
+TEXTURE2D_X(_BasisGIPicture);
+float4 _BasisGIDrawnParams;
+
+/// The picture already holds the light each surface took from its probe or the world's ambient, and the traced light holds it again.
+/// Where the surface's shader is known to add it as its colour times the light and the rays find the same light, the traced light takes
+/// its place. Elsewhere it stays, and only what the traced light has over it is added.
+float4 BasisGICompositeOnce(float2 uv)
+{
+    float3 indirect;
+    float obscurance, rawDepth;
+    BasisGIResolve(uv, indirect, obscurance, rawDepth);
+    if (BasisGIIsSky(rawDepth)) { return float4(0.0, 0.0, 0.0, 1.0); }
+    float2 screen = UnityStereoTransformScreenSpaceTex(uv);
+    float4 drawn = SAMPLE_TEXTURE2D_X_LOD(_BasisGIDrawnLight, sampler_PointClamp, screen, 0);
+    float4 surface = SAMPLE_TEXTURE2D_X_LOD(_BasisGISurface, sampler_PointClamp, screen, 0);
+    float3 picture = max(SAMPLE_TEXTURE2D_X_LOD(_BasisGIPicture, sampler_PointClamp, screen, 0).rgb, 0.0);
+    float receive = lerp(_BasisGILightmapParams.x, 1.0, drawn.a);
+    indirect *= receive;
+    obscurance = lerp(1.0, obscurance, receive);
+    drawn.rgb *= obscurance * _BasisGIDrawnParams.x;
+    float3 added = surface.a < 0.125 && _BasisGIDrawnParams.y > 0.5
+        ? indirect - drawn.rgb
+        : indirect * saturate(1.0 - Luminance(drawn.rgb) / max(Luminance(indirect), 1e-6));
+    // A colour nobody could read is taken from the picture, which is no colour where it is brighter than white.
+    float3 colour = surface.a < 0.5 ? surface.rgb : picture / max(1.0, max(picture.r, max(picture.g, picture.b)));
+    return lerp(float4(0.0, 0.0, 0.0, 1.0), float4(max(added * colour, -picture * obscurance), obscurance), _BasisGIDrawnParams.z);
+}
+
 float3 BasisGIHeat(float value)
 {
     float clamped = saturate(value);

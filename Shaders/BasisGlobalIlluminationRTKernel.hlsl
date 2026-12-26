@@ -3,7 +3,7 @@
 
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
 #include "Packages/com.unity.render-pipelines.core/Runtime/UnifiedRayTracing/Common.hlsl"
-#include "Packages/com.unity.render-pipelines.core/Runtime/UnifiedRayTracing/TraceRayAndQueryHit.hlsl"
+#include "Packages/com.basis.common/BasisTraceCutouts.hlsl"
 #include "Packages/com.basis.globalillumination/Shaders/BasisGlobalIlluminationRTCommon.hlsl"
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/BasisGazeFoveation.hlsl"
 
@@ -34,6 +34,8 @@ int _BasisGIRtRayCount;
 // Which halves of the structure this trace may hit. The structure can be shared with ambient
 // occlusion, which wants its own answer, so the ray narrows it rather than the contents.
 int _BasisGIRtTraceMask;
+// What the bounce comes from: 0 whatever the mask holds, 1 the avatars, 2 only what glows on them.
+int _BasisGIRtSources;
 int _BasisGIRtBounces;
 int _BasisGIRtLightCount;
 int _BasisGIRtLightSamples;
@@ -170,7 +172,7 @@ UnifiedRT::Hit BasisGIRtTraceEscapingProxies(UnifiedRT::DispatchInfo dispatchInf
         ray.direction = direction;
         ray.tMax = tMax;
 
-        hit = UnifiedRT::TraceRayClosestHit(dispatchInfo, accelStruct, mask, ray, 0);
+        hit = BasisTraceClosestHit(dispatchInfo, accelStruct, mask, ray, 0);
         if (!hit.IsValid()) { return hit; }
 
         // Mine on either of two counts: I began inside it (back face), or it is near enough to have been the
@@ -366,7 +368,7 @@ float3 BasisGIRtDirectLighting(UnifiedRT::DispatchInfo dispatchInfo, UnifiedRT::
             float3 shadowOrigin = OffsetRayOrigin(positionWS, normalWS, BASISGI_RT_NORMAL_BIAS);
             float shadowReach = max(0.0, slotDistance - BASISGI_RT_NORMAL_BIAS * 2.0);
 
-            uint shadowMask = (uint)_BasisGIRtTraceMask;
+            uint shadowMask = _BasisGIRtSources != 0 ? BASISGI_RT_CATEGORY_ALL : (uint)_BasisGIRtTraceMask;
             uint solidMask = shadowMask & ~BASISGI_RT_CATEGORY_AVATAR_PROXY;
             uint proxyMask = shadowMask & BASISGI_RT_CATEGORY_AVATAR_PROXY;
 
@@ -377,7 +379,7 @@ float3 BasisGIRtDirectLighting(UnifiedRT::DispatchInfo dispatchInfo, UnifiedRT::
             shadowRay.tMax = shadowReach;
 
             bool blocked = solidMask != 0u
-                && UnifiedRT::TraceRayAnyHit(dispatchInfo, accelStruct, solidMask, shadowRay, 0);
+                && BasisTraceAnyHit(dispatchInfo, accelStruct, solidMask, shadowRay, 0);
             if (!blocked && proxyMask != 0u)
             {
                 float3 walk = shadowOrigin;
@@ -390,6 +392,16 @@ float3 BasisGIRtDirectLighting(UnifiedRT::DispatchInfo dispatchInfo, UnifiedRT::
     }
 
     return total * (BASISGI_RT_LIGHT_INTENSITY / (float)samples);
+}
+
+bool BasisGIRtWorldBlocks(UnifiedRT::DispatchInfo dispatchInfo, UnifiedRT::RayTracingAccelStruct accelStruct, float3 origin, float3 direction, float reach)
+{
+    UnifiedRT::Ray ray;
+    ray.origin = origin;
+    ray.tMin = 0.0;
+    ray.direction = direction;
+    ray.tMax = max(reach, 0.0);
+    return BasisTraceAnyHit(dispatchInfo, accelStruct, BASISGI_RT_CATEGORY_WORLD, ray, 0);
 }
 
 /// <summary>
@@ -476,6 +488,100 @@ float4 BasisGIRtTraceSpecular(UnifiedRT::DispatchInfo dispatchInfo, UnifiedRT::R
     return float4(radiance * fade, confidence * fade);
 }
 
+#define BASISGI_RT_ROUND_RAYS 8
+#define BASISGI_RT_ROUND_TURN 0.03
+
+bool BasisGIRtSurfaceBeside(int3 at, float3 normalWS, float viewDistance, out float3 besideNormal, out float3 besidePosition)
+{
+    besideNormal = float3(0.0, 0.0, 0.0);
+    besidePosition = float3(0.0, 0.0, 0.0);
+    if (any(at.xy < 0) || at.x >= (int)_BasisGIRtSize.x || at.y >= (int)_BasisGIRtSize.y) { return false; }
+    float4 packed = _BasisGIRtPositionTex.Load(int4(at, 0));
+    if (packed.w < 0.5) { return false; }
+    besidePosition = packed.xyz;
+    besideNormal = BasisGIRtDecodeNormal(_BasisGIRtNormalTex.Load(int4(at, 0)).xy);
+    return dot(besideNormal, normalWS) > 0.5 && abs(length(packed.xyz) - viewDistance) < max(0.03, viewDistance * 0.05);
+}
+
+/// A round surface turns on the same way from pixel to pixel; creases, leaves and noise do not.
+bool BasisGIRtTurnsOn(float3 a, float3 b)
+{
+    float sum = length(a) + length(b);
+    return sum < BASISGI_RT_ROUND_TURN || length(a - b) < 0.75 * sum;
+}
+
+/// How the normal and the position change from one pixel to the next along an axis. False where the surface is not smoothly round.
+bool BasisGIRtStepAlong(int3 pixel, int3 axis, float3 normalWS, float3 position, out float3 turn, out float3 along)
+{
+    float viewDistance = length(position);
+    float3 normalA, normalB, positionA, positionB;
+    bool a = BasisGIRtSurfaceBeside(pixel - axis, normalWS, viewDistance, normalA, positionA);
+    bool b = BasisGIRtSurfaceBeside(pixel + axis, normalWS, viewDistance, normalB, positionB);
+    turn = float3(0.0, 0.0, 0.0);
+    along = float3(0.0, 0.0, 0.0);
+    if (a && b)
+    {
+        turn = (normalB - normalA) * 0.5;
+        along = (positionB - positionA) * 0.5;
+        return BasisGIRtTurnsOn(normalWS - normalA, normalB - normalWS);
+    }
+    if (!a && !b) { return false; }
+
+    // The last pixel before the outline: what the two inside of it show, carried on.
+    int side = a ? -1 : 1;
+    float3 normal1 = a ? normalA : normalB;
+    float3 position1 = a ? positionA : positionB;
+    float3 normal2, position2;
+    if (!BasisGIRtSurfaceBeside(pixel + axis * side * 2, normalWS, viewDistance, normal2, position2)) { return false; }
+    if (!BasisGIRtTurnsOn(normalWS - normal1, normal1 - normal2)) { return false; }
+    turn = ((normalWS - normal1) * 1.5 - (normal1 - normal2) * 0.5) * -side;
+    along = (position - position1) * -side;
+    return true;
+}
+
+/// Where a smooth round surface turns so far within a pixel that one ray cannot stand for it - the outline of a ball, a pipe, a rim -
+/// rays go out evenly over the directions the pixel covers, the same ones each frame. Everything else keeps its one ray.
+float4 BasisGIRtGatherSpecular(UnifiedRT::DispatchInfo dispatchInfo, UnifiedRT::RayTracingAccelStruct accelStruct,
+    int3 pixel, float3 position, float3 normalWS, float originBias, float fade, uint seed)
+{
+    float3 turn = float3(0.0, 0.0, 0.0);
+    float3 along = float3(0.0, 0.0, 0.0);
+    float3 turnX, turnY, alongX, alongY;
+    if (BasisGIRtStepAlong(pixel, int3(1, 0, 0), normalWS, position, turnX, alongX) && BasisGIRtStepAlong(pixel, int3(0, 1, 0), normalWS, position, turnY, alongY))
+    {
+        // The way across the pixel in which the normal turns most.
+        float angle = 0.5 * atan2(2.0 * dot(turnX, turnY), dot(turnX, turnX) - dot(turnY, turnY) + 1e-12);
+        turn = turnX * cos(angle) + turnY * sin(angle);
+        along = alongX * cos(angle) + alongY * sin(angle);
+    }
+
+    float amount = length(turn);
+    uint rays = amount < BASISGI_RT_ROUND_TURN ? 1u : (uint)clamp(ceil(amount / BASISGI_RT_ROUND_TURN), 2.0, (float)BASISGI_RT_ROUND_RAYS);
+    float3 toViewer = -normalize(position);
+    float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+    float3 unsure = float3(0.0, 0.0, 0.0);
+
+    UNITY_LOOP
+    for (uint k = 0; k < rays; k++)
+    {
+        float3 at = position;
+        float3 bent = normalWS;
+        if (rays > 1u)
+        {
+            float place = ((float)k + 0.5) / (float)rays - 0.5;
+            at += along * place;
+            bent = normalize(normalWS + turn * place);
+            bent = normalize(bent + max(0.02 - dot(bent, toViewer), 0.0) * toViewer);
+        }
+
+        float4 traced = BasisGIRtTraceSpecular(dispatchInfo, accelStruct, at + _BasisGIRtReference.xyz, bent, originBias, fade, BasisGIRtHash(seed + k * 7919u));
+        sum += float4(traced.rgb * traced.a, traced.a);
+        unsure += traced.rgb;
+    }
+
+    return float4(sum.a > 1e-4 ? sum.rgb / sum.a : unsure / (float)rays, sum.a / (float)rays);
+}
+
 void RayGenExecute(UnifiedRT::DispatchInfo dispatchInfo)
 {
     uint3 id = dispatchInfo.dispatchThreadID;
@@ -513,7 +619,7 @@ void RayGenExecute(UnifiedRT::DispatchInfo dispatchInfo)
     {
         UnifiedRT::RayTracingAccelStruct specularAccel = UNIFIED_RT_GET_ACCEL_STRUCT(_BasisGIRtAccel);
         _BasisGIRtSpecularTex[id] = specularFade > 0.0
-            ? BasisGIRtTraceSpecular(dispatchInfo, specularAccel, positionWS, normalWS, originBias, specularFade, BasisGIRtHash(seed ^ 0x1b873593u))
+            ? BasisGIRtGatherSpecular(dispatchInfo, specularAccel, int3(id), packed.xyz, normalWS, originBias, specularFade, BasisGIRtHash(seed ^ 0x1b873593u))
             : float4(0.0, 0.0, 0.0, 0.0);
     }
 
@@ -567,13 +673,25 @@ void RayGenExecute(UnifiedRT::DispatchInfo dispatchInfo)
         {
             float3 startedAt = origin;
             UnifiedRT::Hit hit = BasisGIRtTraceEscapingProxies(dispatchInfo, accelStruct, origin, direction, BASISGI_RT_RAY_LENGTH, (uint)_BasisGIRtTraceMask);
+            // With the avatars as the only source the world gives no light, but it is still in the way.
+            if (_BasisGIRtSources != 0 && hit.IsValid()
+                && BasisGIRtWorldBlocks(dispatchInfo, accelStruct, startedAt, direction, distance(origin, startedAt) + hit.hitDistance - BASISGI_RT_NORMAL_BIAS))
+            {
+                break;
+            }
             if (!hit.IsValid())
             {
-                radiance += throughput * BasisGIRtSampleSky(direction);
+                // The sky is the world's light, except where it falls on an avatar and bounces off it.
+                bool sky = _BasisGIRtSources == 0
+                    || (_BasisGIRtSources == 1 && bounce > 0 && !BasisGIRtWorldBlocks(dispatchInfo, accelStruct, startedAt, direction, BASISGI_RT_RAY_LENGTH));
+                if (sky)
+                {
+                    radiance += throughput * BasisGIRtSampleSky(direction);
+                }
                 break;
             }
 
-            if (bounce == 0)
+            if (bounce == 0 && _BasisGIRtSources != 2)
             {
                 // Measured from where the ray actually started, not from where it resumed, so stepping out
                 // of a capsule cannot make the thing beyond it read as closer than it is.
@@ -586,6 +704,11 @@ void RayGenExecute(UnifiedRT::DispatchInfo dispatchInfo)
             float3 hitNormal = BasisGIRtHitNormal(instance, hit, direction);
 
             float3 contribution = instance.emission.rgb * BASISGI_RT_EMISSION;
+            if (_BasisGIRtSources == 2)
+            {
+                radiance += contribution;
+                break;
+            }
             contribution += instance.albedo.rgb * BasisGIRtDirectLighting(dispatchInfo, accelStruct, hitPosition, hitNormal, pathSeed);
 
             // A second bounce that lands on something bright is the classic firefly: one pixel in a hundred

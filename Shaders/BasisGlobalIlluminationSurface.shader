@@ -15,6 +15,7 @@ Shader "Hidden/Basis/GlobalIlluminationSurface"
         _AlphaToMask("", Float) = 0
         _AlphaToCoverage("", Float) = 0
         _Mode("", Float) = -1
+        _SampleGI("", Float) = -1
         _EnableUDIMDiscardOptions("", Float) = 0
         _UDIMDiscardCompile("", Float) = 0
         _UDIMDiscardUV("", Float) = 0

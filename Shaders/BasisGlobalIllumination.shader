@@ -517,6 +517,47 @@ Shader "Hidden/Basis/GlobalIllumination"
             }
             ENDHLSL
         }
+
+        Pass
+        {
+            Name "BasisGIDrawnLight"
+            Blend Off
+            Cull Off
+
+            HLSLPROGRAM
+            #pragma vertex DrawnVert
+            #pragma fragment DrawnFrag
+            #pragma target 3.5
+            #pragma multi_compile _ LIGHTMAP_ON
+            #pragma multi_compile_instancing
+            #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/ProbeVolumeVariants.hlsl"
+            #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DOTS.hlsl"
+
+            #include "./BasisGlobalIlluminationDrawnLight.hlsl"
+            ENDHLSL
+        }
+
+        Pass
+        {
+            Name "BasisGICompositeOnce"
+            Blend One SrcAlpha, Zero One
+
+            HLSLPROGRAM
+            #pragma vertex Vert
+            #pragma fragment Frag
+            #pragma target 3.5
+            #pragma multi_compile_local_fragment _ _BASISGI_NORMALS_TEXTURE
+            #pragma multi_compile_local_fragment _ _BASISGI_BILATERAL_UPSAMPLE
+
+            #include "./BasisGlobalIlluminationComposite.hlsl"
+
+            float4 Frag(Varyings input) : SV_Target
+            {
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
+                return BasisGICompositeOnce(input.texcoord);
+            }
+            ENDHLSL
+        }
     }
 
     Fallback Off

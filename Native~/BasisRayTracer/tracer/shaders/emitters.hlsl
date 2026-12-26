@@ -51,6 +51,7 @@ void EmitterPrefix(uint3 id : SV_DispatchThreadID)
         cdf.Store(at, asuint(sum));
     }
     bool usable = sum > 0.0 && isfinite(sum);
+    cdf.Store((e.x + e.w * 2u + 2u) * 4u, asuint(isfinite(sum) ? sum : -1.0));
     float scale = usable ? 1.0 / sum : 0.0;
     for (uint j = 0u; j < e.w; j++)
     {

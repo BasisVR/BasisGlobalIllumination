@@ -198,7 +198,12 @@ public sealed partial class BasisGlobalIlluminationFeature : ScriptableRendererF
 
     public static bool SupportsPlatform()
     {
-        return !BasisGpuDetection.IsMobileGpu && SystemInfo.graphicsShaderLevel >= 35;
+        return !BasisGpuDetection.IsMobileGpu && !IsMobileShaderPlatform(Application.platform) && SystemInfo.graphicsShaderLevel >= 35;
+    }
+
+    public static bool IsMobileShaderPlatform(RuntimePlatform platform)
+    {
+        return platform == RuntimePlatform.Android || platform == RuntimePlatform.IPhonePlayer || platform == RuntimePlatform.tvOS || platform == RuntimePlatform.VisionOS;
     }
 
     /// <summary>

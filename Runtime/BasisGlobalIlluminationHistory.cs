@@ -37,7 +37,7 @@ public sealed partial class BasisGlobalIlluminationHistory
     public RTHandle[] Stats = new RTHandle[2];
     public RTHandle[] Upscale = new RTHandle[2];
     public bool UpscaleValid;
-    public int UpscaleWrite, UpscaleFrame = -1, JitterIndex;
+    public int UpscaleWrite, UpscaleFrame = -1, JitterIndex, LightSources;
     public Vector2 SubmitJitter, DisplayJitter;
     // Reflections accumulate separately from the diffuse bounce and only exist while they are switched on,
     // so a world that never asked for them never pays the two extra targets.

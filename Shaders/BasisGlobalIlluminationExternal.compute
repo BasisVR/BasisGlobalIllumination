@@ -49,6 +49,7 @@ float4 _PreviousCameraPosition[2];
 float4x4 _ResultViewProj[2];
 float4x4 _MirrorToLocal[8];
 float4 _MirrorBounds[16];
+float _DrawnLight;
 
 bool OnMirror(float3 world)
 {
@@ -180,10 +181,13 @@ void PackGBuffer(uint3 id : SV_DispatchThreadID)
         float4 s = LOAD(_Surface, source, view);
         if (s.a < 0.5) { albedo = s.rgb; }
     }
+    float4 drawn = _Layout1.x != 0 ? LOAD(_LightmapMask, source, view) : float4(0.0, 0.0, 0.0, 1.0);
     float3 color = max(0.0, LOAD(_Color, source, view).rgb);
+    // A ray that ends on the screen adds the traced light at that point itself, so the light the draw took from a probe comes off first.
+    if (_Flags.y != 0) { color = max(0.0, color - drawn.rgb * albedo * _DrawnLight); }
     float3 relative = world - _CameraPosition[view].xyz;
     StoreGBuffer(uint2(id.x * 2, id.y), uint4(asuint(relative), PackNormal(normal)));
-    float receive = _Layout1.x != 0 ? LOAD(_LightmapMask, local, view).r : 1.0;
+    float receive = drawn.a;
     uint motion = 0u;
     if (_Layout1.y != 0)
     {

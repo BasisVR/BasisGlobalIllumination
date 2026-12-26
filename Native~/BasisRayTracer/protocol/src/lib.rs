@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
 pub const MAGIC: u32 = 0x3154_5242;
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 pub const RING: usize = 8;
 pub const MAX_CONTEXTS: usize = 6;
 pub const MAX_INSTANCES: usize = 16384;
@@ -10,6 +10,7 @@ pub const MAX_LIGHTS: usize = 64;
 pub const MAX_COMMANDS: usize = 8192;
 pub const MAX_EMITTERS: usize = 2048;
 pub const MAX_DIRTY: usize = 512;
+pub const MAX_AVATAR_BOXES: usize = 32;
 pub const UPLOAD_WIDTH: u32 = 2048;
 pub const UPLOAD_HEIGHT: u32 = 512;
 pub const UPLOAD_TEXELS: u32 = UPLOAD_WIDTH * UPLOAD_HEIGHT;
@@ -45,6 +46,7 @@ pub const CAP_OMM: u32 = 4;
 pub const CAP_TIER_1_2: u32 = 8;
 pub const CAP_DIRECT: u32 = 16;
 
+pub const RESERVED_GLOW: usize = 10;
 pub const RESERVED_UPLOAD_MARK: usize = 26;
 pub const RESERVED_UPLOAD_LOST: usize = 28;
 pub const RESERVED_UPLOAD_TRACKED: usize = 29;
@@ -82,6 +84,7 @@ pub const INSTANCE_AVATAR: u32 = 1;
 pub const INSTANCE_NO_SHADOW: u32 = 2;
 pub const INSTANCE_EMITTER: u32 = 4;
 pub const INSTANCE_DYNAMIC: u32 = 8;
+pub const MASK_AVATAR: u32 = 0x20;
 pub const MASK_DYNAMIC: u32 = 2;
 
 pub const LIGHT_DIRECTIONAL: u32 = 0;
@@ -98,6 +101,8 @@ pub const FLAG_PROBES: u32 = 128;
 pub const FLAG_BAKED_HYBRID: u32 = 256;
 pub const FLAG_MOTION: u32 = 512;
 pub const FLAG_RESTIR_GI: u32 = 1024;
+pub const FLAG_AVATARS_ONLY: u32 = 2048;
+pub const FLAG_AVATAR_GLOW: u32 = 4096;
 
 #[repr(C)]
 pub struct Header {
@@ -201,6 +206,11 @@ pub struct FrameParams {
     pub dirty_count: u32,
     pub ambient: [[f32; 4]; 7],
     pub views: [View; 2],
+    pub avatar_count: i32,
+    pub glow_reach: f32,
+    pub glow_power: f32,
+    pub avatar_pad: u32,
+    pub avatar_boxes: [[f32; 4]; MAX_AVATAR_BOXES * 2],
 }
 
 #[repr(C)]
@@ -288,7 +298,7 @@ const _: () = assert!(std::mem::size_of::<Material>() == 96);
 const _: () = assert!(std::mem::size_of::<Light>() == 64);
 const _: () = assert!(std::mem::size_of::<Command>() == 32);
 const _: () = assert!(std::mem::size_of::<View>() == 272);
-const _: () = assert!(std::mem::size_of::<FrameParams>() == 224 + 544);
+const _: () = assert!(std::mem::size_of::<FrameParams>() == 224 + 544 + 16 + MAX_AVATAR_BOXES * 32);
 
 #[derive(Default, Clone, Copy)]
 pub struct IdHasher(u64);

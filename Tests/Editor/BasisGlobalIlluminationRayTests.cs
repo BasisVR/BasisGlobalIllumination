@@ -108,6 +108,36 @@ namespace Basis.Tests.GlobalIllumination
         }
 
         [Test]
+        public void AvatarSourcesKeepTheWorldInTheWay()
+        {
+            int avatars = BasisGlobalIlluminationSettings.AvatarLayers(), world = BasisGlobalIlluminationSettings.WorldLayers().value;
+            if (avatars == 0) { Assert.Ignore("this project has no avatar layers"); }
+            volume.specular = false;
+
+            Assert.AreEqual(0, volume.LightSources);
+
+            volume.rayTracedLayerMask = avatars;
+            Assert.AreEqual(1, volume.LightSources);
+            Assert.AreEqual(BasisTracedCategory.Avatar, volume.TraceCategories);
+            Assert.AreEqual(avatars | world, volume.ResolvedSceneSettings().layerMask.value);
+            Assert.AreEqual(avatars | world, volume.ResolvedLightSettings().layerMask.value);
+
+            volume.avatarGlowOnly = true;
+            Assert.AreEqual(2, volume.LightSources);
+            Assert.AreEqual(avatars | world, volume.ResolvedSceneSettings().layerMask.value);
+
+            volume.rayTracedLayerMask = world;
+            Assert.AreEqual(0, volume.LightSources, "the glow choice only counts with the avatars alone");
+            Assert.AreEqual(world, volume.ResolvedSceneSettings().layerMask.value);
+
+            volume.specular = true;
+            volume.specularIntensity = 1f;
+            volume.specularMode = BasisGlobalIlluminationMode.RayTraced;
+            Assert.AreEqual(avatars | world, volume.ResolvedSceneSettings().layerMask.value, "a traced reflection shows the avatars");
+            Assert.AreEqual(world, volume.ResolvedSceneSettings(false).layerMask.value);
+        }
+
+        [Test]
         public void LightSettingsShareTheEmitterControls()
         {
             volume.emitters = true;

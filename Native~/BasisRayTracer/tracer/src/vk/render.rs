@@ -1,6 +1,7 @@
 use super::device::*;
 use super::interop::*;
 use super::scene::*;
+use crate::glow::*;
 use crate::lightgrid::*;
 use crate::{Fallible, os};
 use ash::vk;
@@ -90,7 +91,8 @@ pub const TIMESTAMPS: u32 = 8;
 pub fn context_base(context: usize) -> u32 { 64 + context as u32 * 32 }
 
 const fn align(x: u64, to: u64) -> u64 { x.div_ceil(to) * to }
-const CONSTANTS_BYTES: u64 = 1024;
+const CONSTANTS_BYTES: u64 = 2048;
+const _: () = assert!((std::mem::size_of::<FrameParams>() + std::mem::size_of::<Extra>()) as u64 <= CONSTANTS_BYTES);
 const INSTANCES_OFFSET: u64 = align(CONSTANTS_BYTES, 768);
 const MATERIALS_OFFSET: u64 = align(INSTANCES_OFFSET + (MAX_INSTANCES * 96) as u64, 768);
 const LIGHTS_OFFSET: u64 = align(MATERIALS_OFFSET + (MAX_MATERIALS * 96) as u64, 256);
@@ -149,6 +151,8 @@ pub struct Renderer {
     pub blue_noise: Buffer,
     pub queries: vk::QueryPool,
     pub timings: [u32; 8],
+    pub glow: Glow,
+    pub glow_readback: Buffer,
     pub commands: Vec<vk::CommandBuffer>,
     pub ring: Buffer,
     pub slot_fences: [u64; RING],
@@ -297,12 +301,14 @@ impl Renderer {
             for s in 0..RING as u32 { heap.buffer(gpu, HEAP_LIGHT_GRID + s, grid_gpu[0].buffer, 0, GRID_BYTES); }
             let grid_commands = gpu.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(gpu.command_pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(RING as u32)).map_err(err("allocate grid command buffers"))?;
             let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let glow_readback = match gpu.buffer(GLOW_BYTES * RING as u64, vk::BufferUsageFlags::STORAGE_BUFFER, host | vk::MemoryPropertyFlags::HOST_CACHED) { Ok(b) => b, Err(_) => gpu.buffer(GLOW_BYTES * RING as u64, vk::BufferUsageFlags::STORAGE_BUFFER, host)? };
             let bounds_readback = match gpu.buffer(SUBMESH_CAPACITY * 32, vk::BufferUsageFlags::STORAGE_BUFFER, host | vk::MemoryPropertyFlags::HOST_CACHED) { Ok(b) => b, Err(_) => gpu.buffer(SUBMESH_CAPACITY * 32, vk::BufferUsageFlags::STORAGE_BUFFER, host)? };
             let alpha_readback = gpu.buffer(crate::opaque::ALPHA_MIN_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER, host)?;
             heap.buffer(gpu, crate::opaque::HEAP_ALPHA_MIN, scene.alpha_min.buffer, 0, crate::opaque::ALPHA_MIN_BYTES);
             Ok(Renderer {
                 layout, set_layouts, sets: [set0, set1], pools: [pool0, pool1], samplers, compute, cache, cache_args, blue_noise, queries, timings: [0; 8], commands, ring, slot_fences: [0; RING], eligible: Vec::new(),
                 contexts: (0..MAX_CONTEXTS).map(|_| None).collect(), upload, fence_unity, fence_tracer, scratch: std::cell::Cell::new((SCRATCH_DESCRIPTORS, 0)),
+                glow: Default::default(), glow_readback,
                 grid: LightGrid::new(), bounds_readback, bounds_pending: None, bounds_dirty: None, prepared: 0, opaque: Default::default(), alpha_readback, grid_gpu, grid_commands,
             })
         }
@@ -336,6 +342,8 @@ impl Renderer {
                 self.bounds_pending = None;
             }
         }
+        if self.glow.asked(slot) { self.glow.absorb(slot, unsafe { (self.glow_readback.mapped as *const u8).add(slot * GLOW_BYTES as usize) }); }
+        self.glow.measure(unsafe { &*slot_ptr }, |mesh| scene.meshes.get(&mesh).map(|m| m.submesh_offset as usize), |at| self.grid.bound(at));
         let out = unsafe { self.ring.mapped.add((SLOT_STRIDE * slot as u64 + GRID_OFFSET) as usize) };
         self.grid.begin(slot_ptr, out, |mesh| scene.meshes.get(&mesh).map(|m| m.submesh_offset as usize));
         self.prepared = frame;
@@ -452,8 +460,10 @@ impl Renderer {
                 if !m.committed || at >= scene.submesh_cpu.len() || material >= (params.material_count as usize).min(MAX_MATERIALS) || triangles != e.triangle_count || triangles < CDF_MIN_TRIANGLES || triangles > CDF_MAX_TRIANGLES || triangles > budget { continue; }
                 let known = scene.cdf_ranges.get(&at).copied();
                 if known.is_some_and(|(_, _, built)| frame < built + CDF_REFRESH + (at as u64 & 63)) { continue; }
-                let offset = match known { Some((offset, _, _)) => offset, None => match take(&mut scene.cdf_alloc, triangles as u64 * 2 + 2, 1) { Some(o) => o, None => continue } };
-                scene.cdf_ranges.insert(at, (offset, triangles * 2 + 2, frame));
+                let offset = match known { Some((offset, _, _)) => offset, None => match take(&mut scene.cdf_alloc, triangles as u64 * 2 + 3, 1) { Some(o) => o, None => continue } };
+                scene.cdf_ranges.insert(at, (offset, triangles * 2 + 3, frame));
+                if known.is_none() { self.glow.forget(at); }
+                if inst.mask & MASK_AVATAR != 0 { self.glow.ask(slot, at, offset + triangles as u64 * 2 + 2, &src.materials[material], |id| scene.textures.get(&id).is_some_and(|t| t.readable)); }
                 if scene.submesh_cpu[at].cdf != offset as u32 + 1 { scene.submesh_cpu[at].cdf = offset as u32 + 1; scene.tables_dirty = true; }
                 cdf_jobs.push([offset as u32, m.vertex_offset as u32, (m.index_offset + s.index_start as u64) as u32, triangles, material as u32, 0, 0, 0]);
                 cdf_longest = cdf_longest.max(triangles);
@@ -511,6 +521,13 @@ impl Renderer {
                 self.pipeline(gpu, cmd, P_EMITTER_CUTS);
                 self.push(gpu, cmd, constants);
                 self.dispatch(gpu, cmd, (cdf_longest + 2).div_ceil(64), cdf_jobs.len() as u32);
+                barrier(gpu, cmd);
+            }
+            if self.glow.asked(slot) {
+                let copies: Vec<vk::BufferCopy> = self.glow.offsets(slot).enumerate().map(|(i, offset)| vk::BufferCopy { src_offset: offset * 4, dst_offset: slot as u64 * GLOW_BYTES + i as u64 * 4, size: 4 }).collect();
+                gpu.device.cmd_copy_buffer(cmd, scene.cdf.buffer, self.glow_readback.buffer, &copies);
+                let host = [vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER).src_access_mask(vk::AccessFlags2::TRANSFER_WRITE).dst_stage_mask(vk::PipelineStageFlags2::HOST).dst_access_mask(vk::AccessFlags2::HOST_READ)];
+                gpu.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&host));
                 barrier(gpu, cmd);
             }
             if self.bounds_pending.is_none() {
@@ -591,7 +608,7 @@ impl Renderer {
         stamp(5);
         let iterations = if params.flags & FLAG_DENOISE != 0 { 4 } else { 0 };
         let history_target = cb + CTX_HISTORY_UAV + history_write;
-        let mut source = if iterations > 0 { cb + CTX_FILTER_UAV + 1 } else { history_target };
+        let mut source = history_target;
         self.pipeline(gpu, cmd, P_TEMPORAL);
         self.push(gpu, cmd, [source, 0, 0, 0, 0, 0, 0, 0]);
         self.dispatch(gpu, cmd, full.div_ceil(8), height.div_ceil(8));
@@ -599,7 +616,7 @@ impl Renderer {
         stamp(6);
         self.pipeline(gpu, cmd, P_WAVELET);
         for i in 0..iterations {
-            let target = if i == 0 { history_target } else { cb + CTX_FILTER_UAV + (i & 1 ^ 1) };
+            let target = cb + CTX_FILTER_UAV + (i & 1 ^ 1);
             self.push(gpu, cmd, [source, target, 1u32 << i, i, 0, 0, 0, 0]);
             self.dispatch(gpu, cmd, full.div_ceil(8), height.div_ceil(8));
             barrier(gpu, cmd);

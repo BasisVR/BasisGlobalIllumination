@@ -15,7 +15,7 @@ public struct BasisExternalRayView
 }
 
 [StructLayout(LayoutKind.Sequential)]
-public struct BasisExternalRayFrame
+public unsafe struct BasisExternalRayFrame
 {
     public ulong frame;
     public uint instanceCount, materialCount, lightCount, commandCount, uploadTexels, flags, width, height, viewCount, samples, bounces;
@@ -27,6 +27,10 @@ public struct BasisExternalRayFrame
     public uint dirtyCount;
     public Vector4 ambient0, ambient1, ambient2, ambient3, ambient4, ambient5, ambient6;
     public BasisExternalRayView view0, view1;
+    public int avatarCount;
+    public float glowReach, glowPower;
+    public uint avatarPad;
+    public fixed float avatarBoxes[BasisExternalRayTracer.MaxAvatarBoxes * 8];
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -75,7 +79,8 @@ public struct BasisExternalRayEmitter
 public static unsafe partial class BasisExternalRayTracer
 {
     private const string Dll = "BasisRayTracingBridge2";
-    public const int ProtocolVersion = 6;
+    public const int ProtocolVersion = 7;
+    public const int MaxAvatarBoxes = 32;
     public const int MaxContexts = 6;
     public const int MaxInstances = 16384, MaxMaterials = 8192, MaxLights = 64, MaxCommands = 8192, MaxEmitters = 2048, MaxMeshes = 16384, MaxTextures = 4096, MaxDirty = 512;
     public const int UploadWidth = 2048, UploadHeight = 512, UploadTexels = UploadWidth * UploadHeight, Ring = 8;
@@ -85,8 +90,10 @@ public static unsafe partial class BasisExternalRayTracer
     public const uint AlphaOpaque = 0, AlphaCutout = 1, AlphaBlend = 2;
     public const uint MaterialDoubleSided = 1, MaterialUnlit = 2, MaterialAnimated = 4, MaterialEmitter = 8, MaterialTileDiscard = 128;
     public const int MaterialTileChannelShift = 5, MaterialAlphaChannelShift = 8;
-    public const uint InstanceAvatar = 1, InstanceNoShadow = 2, InstanceDynamic = 8, MaskDynamic = 2;
-    public const uint FlagResetHistory = 1, FlagScreenReuse = 2, FlagShadows = 4, FlagDenoise = 8, FlagSameFrame = 16, FlagCacheReset = 64, FlagProbes = 128, FlagBakedHybrid = 256, FlagRestirGI = 1024;
+    public const uint InstanceAvatar = 1, InstanceNoShadow = 2, InstanceDynamic = 8;
+    // A mesh of the world, one that casts shadows, an avatar's, and one that is only a shadow. Moving meshes of the world also have MaskDynamic.
+    public const uint MaskWorld = 0x41, MaskWorldCaster = 0x45, MaskAvatar = 0x21, MaskShadowOnly = 0x04, MaskAvatarShadowOnly = 0x10, MaskDynamic = 0x02;
+    public const uint FlagResetHistory = 1, FlagScreenReuse = 2, FlagShadows = 4, FlagDenoise = 8, FlagSameFrame = 16, FlagCacheReset = 64, FlagProbes = 128, FlagBakedHybrid = 256, FlagRestirGI = 1024, FlagAvatarsOnly = 2048, FlagAvatarGlow = 4096;
     public const int StatusStarting = 0, StatusReady = 1, StatusFailed = 2, StatusExited = 3;
     public const uint CapSer = 1, CapSerReorders = 2, CapOmm = 4;
     public const int ApiDirectX = 1, ApiVulkan = 2;
@@ -136,11 +143,13 @@ public static unsafe partial class BasisExternalRayTracer
         public readonly Vector4[] FramePosition = new Vector4[4];
         public readonly int[] FrameUnity = new int[2];
         public float SubmitTime;
+        public float LitUntil;
         public RenderTexture ResultAt(uint parity) => Direct && (parity & 1) == 1 ? Result1 : Result;
         public int Width, Height, Views, LastUsed;
         public uint Parity, LastParity;
         public ulong LastFrame;
         public bool ResultValid, Reset = true;
+        public uint Sources;
         public readonly Matrix4x4[] Previous = new Matrix4x4[2];
         public readonly Vector4[] Position = new Vector4[2];
     }
@@ -151,6 +160,9 @@ public static unsafe partial class BasisExternalRayTracer
     [NoAutoStaticsCleanup] private static readonly Context[] contexts = new Context[MaxContexts];
     private static int filledUnityFrame = -1;
     private static ulong filledFrame;
+    private static float filledAt;
+    private const float IdleInterval = 0.25f;
+    private const float HeldSeconds = 1f, HeldFurther = 1.1f;
     public static BasisExternalRayScene Scene { get; private set; }
 
     private static byte* shared;
@@ -543,6 +555,16 @@ public static unsafe partial class BasisExternalRayTracer
     }
     public static uint GpuMicroseconds(int pass) => Stat(10 + pass);
 
+    // How much of the glow taken from the avatars' boxes their surfaces really have. All of it until the tracer weighed them.
+    public static float GlowShare
+    {
+        get
+        {
+            float share = BitConverter.Int32BitsToSingle((int)Stat(21)) - 1f;
+            return share >= 0f && share <= 1f ? share : 1f;
+        }
+    }
+
     public static Context Prepare(Camera camera, int width, int height, int views, bool sameFrame)
     {
         if (width <= 0 || height <= 0 || (long)width * views * 2 > 16384 || height * 2 > 16384) { return null; }
@@ -585,6 +607,25 @@ public static unsafe partial class BasisExternalRayTracer
         return false;
     }
 
+    public enum CaptureLight { None, Waiting, Missing, Drawn }
+
+    // How far the light of a photo from this camera is: Missing asks for a render that hands the tracer a frame, Drawn means the next render shows a finished one.
+    public static CaptureLight CaptureLightOf(Camera camera)
+    {
+        if (!Started || Failed || BasisRT_Status() != StatusReady) { return CaptureLight.None; }
+        for (int i = 0; i < MaxContexts; i++)
+        {
+            Context context = contexts[i];
+            if (context == null || !ReferenceEquals(context.Camera, camera)) { continue; }
+            context.LastUsed = Time.frameCount;
+            if (BasisRT_Ready(i) == 0 || !CanSubmit(out _)) { return CaptureLight.Waiting; }
+            if (!context.ResultValid || context.LastFrame == 0) { return CaptureLight.Missing; }
+            if (!Finished(context.LastFrame)) { return CaptureLight.Waiting; }
+            return BasisRT_Submitted() < context.LastFrame ? CaptureLight.Missing : CaptureLight.Drawn;
+        }
+        return CaptureLight.None;
+    }
+
     public static bool SceneFilledThisFrame(out ulong source)
     {
         source = filledFrame;
@@ -595,6 +636,33 @@ public static unsafe partial class BasisExternalRayTracer
     {
         filledUnityFrame = Time.frameCount;
         filledFrame = frame;
+        filledAt = Time.realtimeSinceStartup;
+    }
+
+    /// <summary>
+    /// Whether this camera can leave its frame alone because the light comes from avatars alone and none near enough gives any.
+    /// An avatar walking to and fro at the limit, or one that blinks, is held a while so that the light does not start over
+    /// each time. The scene is still handed over a few times a second, which is how an avatar that comes near is noticed.
+    /// </summary>
+    public static bool NoAvatarLights(Camera camera, Vector3 eye, BasisGlobalIlluminationSettings settings)
+    {
+        if (!Started || Failed || Scene == null || Scene.Arrived < 1f || filledFrame == 0) { return false; }
+        bool glow = settings.AvatarGlowOnly;
+        // Its own occlusion is the one thing a view without an avatar still shows.
+        if (!glow && settings.obscuranceIntensity > 0f && settings.obscuranceRadius > 0f) { return false; }
+        float now = Time.realtimeSinceStartup;
+        for (int i = 0; i < MaxContexts; i++)
+        {
+            Context context = contexts[i];
+            if (context == null || !ReferenceEquals(context.Camera, camera)) { continue; }
+            float reach = settings.fadeDistance + Mathf.Max(glow ? 0f : settings.maxRayLength, Scene.GlowReach);
+            if (Scene.AvatarWithin(eye, now < context.LitUntil ? reach * HeldFurther : reach, glow)) { context.LitUntil = now + HeldSeconds; }
+            if (now < context.LitUntil || !context.ResultValid || context.LastFrame == 0 || now - filledAt > IdleInterval) { return false; }
+            context.LastUsed = Time.frameCount;
+            context.Reset = true;
+            return true;
+        }
+        return false;
     }
 
     public static void CopyScene(ulong source, ulong target, ref BasisExternalRayFrame parameters)
@@ -608,6 +676,10 @@ public static unsafe partial class BasisExternalRayTracer
         parameters.uploadTexels = 0;
         parameters.skyIntensity = from->skyIntensity;
         parameters.ambient0 = from->ambient0; parameters.ambient1 = from->ambient1; parameters.ambient2 = from->ambient2;
+        parameters.avatarCount = from->avatarCount;
+        parameters.glowReach = from->glowReach;
+        parameters.glowPower = from->glowPower;
+        for (int i = 0; i < from->avatarCount * 8; i++) { parameters.avatarBoxes[i] = from->avatarBoxes[i]; }
         parameters.ambient3 = from->ambient3; parameters.ambient4 = from->ambient4; parameters.ambient5 = from->ambient5; parameters.ambient6 = from->ambient6;
         Buffer.MemoryCopy(Instances(source), Instances(target), sizeof(BasisExternalRayInstance) * MaxInstances, sizeof(BasisExternalRayInstance) * (long)from->instanceCount);
         Buffer.MemoryCopy(Materials(source), Materials(target), sizeof(BasisExternalRayMaterial) * MaxMaterials, sizeof(BasisExternalRayMaterial) * (long)from->materialCount);

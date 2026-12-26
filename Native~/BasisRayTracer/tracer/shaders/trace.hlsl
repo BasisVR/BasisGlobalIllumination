@@ -138,7 +138,7 @@ Hit ResolveHit(HitObj hitObject, float coneSpread)
     return hit;
 }
 
-bool Occluded(RaytracingAccelerationStructure tlas, float3 origin, float3 direction, float distance)
+bool OccludedBy(RaytracingAccelerationStructure tlas, uint mask, float3 origin, float3 direction, float distance)
 {
     RayDesc ray;
     ray.Origin = origin;
@@ -146,7 +146,58 @@ bool Occluded(RaytracingAccelerationStructure tlas, float3 origin, float3 direct
     ray.TMin = 0.0;
     ray.TMax = distance;
     float t;
-    return AnyOccluder(tlas, ray, 0xFE, t);
+    return AnyOccluder(tlas, ray, mask, t);
+}
+
+bool Occluded(RaytracingAccelerationStructure tlas, float3 origin, float3 direction, float distance) { return OccludedBy(tlas, MASK_SHADOW, origin, direction, distance); }
+
+bool AvatarsOnly() { return (frame.flags & FLAG_AVATARS_ONLY) != 0; }
+bool AvatarGlow() { return (frame.flags & FLAG_AVATAR_GLOW) != 0; }
+
+// Whether an avatar is within reach of a surface, or cannot be told to be farther. A box's first corner tells whether anything in it glows.
+bool AvatarNear(float3 p, float reach, bool glowing)
+{
+    if (frame.avatarCount < 0) { return true; }
+    for (int i = 0; i < frame.avatarCount; i++)
+    {
+        float4 low = frame.avatarBoxes[i * 2];
+        float3 d = max(max(low.xyz - p, p - frame.avatarBoxes[i * 2 + 1].xyz), 0.0);
+        if (dot(d, d) < reach * reach && (!glowing || low.w > 0.0)) { return true; }
+    }
+    return false;
+}
+
+// With the avatars as the only source: whether none is near enough to light a surface, by what it reflects or by what glows on it.
+// Past the ray length an avatar fills less than a thousandth of what a surface sees.
+bool Unreached(float3 p)
+{
+    return AvatarsOnly() && !AvatarNear(p, max(AvatarGlow() ? 0.0 : frame.maxDistance * 0.25, frame.glowReach), AvatarGlow());
+}
+
+// With the avatars as the only source the world gives no light, but it is still in the way.
+HitObj TraceLight(RaytracingAccelerationStructure tlas, RayDesc ray)
+{
+    if (!AvatarsOnly())
+    {
+        return TraceClosest(tlas, MASK_VISIBLE, ray);
+    }
+    HitObj h = TraceClosest(tlas, MASK_AVATAR, ray);
+    if (h.IsHit() && OccludedBy(tlas, MASK_WORLD, ray.Origin, ray.Direction, max(h.GetRayTCurrent() * 0.999 - frame.normalBias, 0.0)))
+    {
+        h.p.hit = 0u;
+    }
+    return h;
+}
+
+// The ambient light an avatar stands in, which no ray of its own finds while the avatars are the only source.
+float3 AvatarAmbient(RaytracingAccelerationStructure tlas, float3 origin, float3 normal, float3 geometric, inout uint rng)
+{
+    float3 direction = CosineSample(normal, float2(Random(rng), Random(rng)));
+    if (dot(direction, geometric) <= 0.0 || OccludedBy(tlas, MASK_WORLD, origin, direction, frame.maxDistance))
+    {
+        return 0.0;
+    }
+    return SampleAmbient(direction);
 }
 
 Emitter LoadEmitter(uint index) { StructuredBuffer<Emitter> b = ResourceDescriptorHeap[HEAP_EMITTERS + frame.slot]; return b[index]; }
@@ -408,7 +459,7 @@ LightCandidate ContactCandidate(RaytracingAccelerationStructure tlas, GridCell g
     ray.Direction = direction;
     ray.TMin = 0.0;
     ray.TMax = reach;
-    HitObj h = TraceClosest(tlas, MASK_VISIBLE, ray);
+    HitObj h = TraceClosest(tlas, AvatarsOnly() ? MASK_AVATAR : MASK_VISIBLE, ray);
     if (!h.IsHit()) { return c; }
     uint instanceIndex = h.GetInstanceID(), geometry = h.GetGeometryIndex();
     Instance instance = LoadInstance(instanceIndex);
@@ -542,7 +593,9 @@ bool ScreenRadiance(Texture2D<uint4> gbuffer, float3 position, float3 normal, ou
         Surface s = LoadSurface(gbuffer, p, v);
         if (!s.valid) { continue; }
         float expected = length(position - frame.views[v].position.xyz);
-        if (abs(s.distance - expected) > max(0.02, expected * 0.01)) { continue; }
+        // A texel of a floor seen flat spans far more depth along it than across it, so depths alone match only in stripes: the point must
+        // lie in the texel's plane.
+        if (abs(dot(position - s.position, normal)) > max(0.02, expected * 0.005) || abs(s.distance - expected) > max(0.1, expected * 0.1)) { continue; }
         if (dot(s.normal, normal) < 0.7) { continue; }
         radiance = s.radiance;
         return true;
@@ -622,10 +675,12 @@ bool PrimarySurface(RaytracingAccelerationStructure tlas, float3 viewer, inout S
     return avatar;
 }
 
-float3 HitLighting(RaytracingAccelerationStructure tlas, float3 origin, float3 position, float3 normal, float3 geometric, float3 viewer, bool cache, inout uint rng, out float coverage)
+uint CacheSide(Hit hit, Material material) { return hit.front || (material.flags & MATERIAL_DOUBLE_SIDED) != 0u ? 0u : CACHE_BACK; }
+
+float3 HitLighting(RaytracingAccelerationStructure tlas, float3 origin, float3 position, float3 normal, float3 geometric, uint side, float3 viewer, bool cache, inout uint rng, out float coverage)
 {
     float nearRadius = CacheCellSize(position, viewer) * 3.0;
-    float4 cached = cache ? CacheLookup(position, geometric, viewer, Random(rng)) : 0.0;
+    float4 cached = cache ? CacheLookup(position, geometric, side, viewer, Random(rng)) : 0.0;
     coverage = saturate(cached.a * 2.0);
     bool far = (frame.flags & FLAG_BAKED_HYBRID) == 0;
     bool split = coverage >= 1.0 && far;
@@ -643,6 +698,7 @@ struct Bounce
     float3 radiance;
     bool hit, terminal;
     float3 position, normal, geometric;
+    uint side;
 };
 
 float3 UniformHemisphere(float3 n, float2 u)
@@ -672,10 +728,13 @@ Bounce TraceRadiance(RaytracingAccelerationStructure tlas, Texture2D<uint4> gbuf
         ray.Direction = direction;
         ray.TMin = 0.0;
         ray.TMax = frame.maxDistance;
-        HitObj hitObject = TraceClosest(tlas, MASK_VISIBLE, ray);
+        HitObj hitObject = TraceLight(tlas, ray);
         if (!hitObject.IsHit())
         {
-            radiance += throughput * SampleAmbient(direction);
+            if (!AvatarsOnly())
+            {
+                radiance += throughput * SampleAmbient(direction);
+            }
             if (segment == 0) { first.terminal = true; }
             break;
         }
@@ -693,14 +752,21 @@ Bounce TraceRadiance(RaytracingAccelerationStructure tlas, Texture2D<uint4> gbuf
             first.position = hitOrigin;
             first.normal = hit.normal;
             first.geometric = hit.geometricNormal;
+            first.side = CacheSide(hit, material);
         }
         radiance += throughput * SurfaceEmission(material, hit, emission, fromNormal, direction, t);
+        if (AvatarGlow())
+        {
+            if (segment == 0) { first.terminal = true; }
+            break;
+        }
         bool trusted = t > CacheCellSize(hit.position, viewer) * 1.5 || segment >= 2;
         float3 screen;
-        if ((frame.flags & FLAG_SCREEN_REUSE) != 0 && ScreenRadiance(gbuffer, hit.position, hit.normal, screen))
+        // A metal's light on the screen is all reflection, and from here it reflects something else.
+        if ((frame.flags & FLAG_SCREEN_REUSE) != 0 && Metallic(material) < 0.1 && ScreenRadiance(gbuffer, hit.position, hit.normal, screen))
         {
             radiance += throughput * max(0.0, screen - emission);
-            if (instance.lightmap < 0 && trusted) { radiance += throughput * albedo * CacheLookup(hit.position, hit.geometricNormal, viewer, Random(rng)).rgb; }
+            if (instance.lightmap < 0 && trusted && (material.flags & MATERIAL_UNLIT) == 0u) { radiance += throughput * albedo * CacheLookup(hit.position, hit.geometricNormal, CacheSide(hit, material), viewer, Random(rng)).rgb; }
             if (segment == 0) { first.terminal = true; }
             break;
         }
@@ -719,7 +785,11 @@ Bounce TraceRadiance(RaytracingAccelerationStructure tlas, Texture2D<uint4> gbuf
             break;
         }
         float coverage;
-        radiance += throughput * albedo * HitLighting(tlas, hitOrigin, hit.position, hit.normal, hit.geometricNormal, viewer, trusted, rng, coverage);
+        radiance += throughput * albedo * HitLighting(tlas, hitOrigin, hit.position, hit.normal, hit.geometricNormal, CacheSide(hit, material), viewer, trusted, rng, coverage);
+        if (AvatarsOnly())
+        {
+            radiance += throughput * albedo * AvatarAmbient(tlas, hitOrigin, hit.normal, hit.geometricNormal, rng);
+        }
         if (coverage >= 1.0) { break; }
         throughput *= albedo * (1.0 - coverage);
         if (segment >= 2)
@@ -790,10 +860,10 @@ SH GatherSH(RaytracingAccelerationStructure tlas, Texture2D<uint4> gbuffer, floa
     return sh;
 }
 
-bool CacheSettled(float3 p, float3 n, float3 viewer, float rnd)
+bool CacheSettled(float3 p, float3 n, uint side, float3 viewer, float rnd)
 {
     CacheFrame f = CacheLocate(p, n, viewer, rnd);
-    int index = CacheFind(CacheKey(int3(floor(p / f.size)), f.level, f.axis));
+    int index = CacheFind(CacheKey(int3(floor(p / f.size)), f.level, f.axis, side));
     if (index < 0) { return false; }
     RWByteAddressBuffer resolved = ResourceDescriptorHeap[HEAP_CACHE_RESOLVED];
     float samples;
@@ -1090,15 +1160,27 @@ void ReferenceRayGen(uint mode, uint2 pixel)
             ray.Direction = direction;
             ray.TMin = 0.0;
             ray.TMax = frame.maxDistance;
-            HitObj h = TraceClosest(tlas, MASK_VISIBLE, ray);
-            if (!h.IsHit()) { radiance += throughput * SampleAmbient(direction); break; }
+            HitObj h = TraceLight(tlas, ray);
+            if (!h.IsHit())
+            {
+                if (!AvatarsOnly())
+                {
+                    radiance += throughput * SampleAmbient(direction);
+                }
+                break;
+            }
             Hit hit = ResolveHit(h, 0.35);
             Material material = LoadMaterial(hit.materialIndex);
             float4 baseColor = material.baseColor * SampleTexture(material.baseTexture, hit.uv0, material.baseST, hit.lod, 512.0);
             float3 albedo = saturate(baseColor.rgb) * (1.0 - Metallic(material) * 0.75);
             if (hit.front || (material.flags & MATERIAL_DOUBLE_SIDED) != 0u) { radiance += throughput * MaterialEmission(material, hit.uv0, hit.lod, 512.0, baseColor.rgb) * frame.emissionScale; }
+            if (AvatarGlow()) { break; }
             if ((material.flags & MATERIAL_UNLIT) != 0) { radiance += throughput * baseColor.rgb; break; }
             origin = hit.position + hit.geometricNormal * frame.normalBias;
+            if (AvatarsOnly())
+            {
+                radiance += throughput * albedo * AvatarAmbient(tlas, origin, hit.normal, hit.geometricNormal, rng);
+            }
             for (uint l = 0; l < frame.lightCount; l++)
             {
                 LightCandidate c = PunctualCandidate(origin, hit.normal, l);
@@ -1222,6 +1304,7 @@ void Trace(uint mode, uint2 index, uint dispatchWidth)
 
     if (mode == 3)
     {
+        if (AvatarGlow()) { return; }
         float3 viewer = frame.views[0].position.xyz;
         uint rng = Hash(index.x * 7919u + index.y * 104729u) ^ Hash(frame.frameIndex * 15485863u + 5u);
         float z = 1.0 - 2.0 * Random(rng), phi = 2.0 * PI * Random(rng);
@@ -1236,12 +1319,13 @@ void Trace(uint mode, uint2 index, uint dispatchWidth)
         Hit hit = ResolveHit(h, 0.35);
         if ((frame.flags & FLAG_BAKED_HYBRID) != 0 && LoadInstance(hit.instanceIndex).lightmap >= 0) { return; }
         float3 position = hit.position + hit.geometricNormal * frame.normalBias;
+        uint side = CacheSide(hit, LoadMaterial(hit.materialIndex));
         float levelRandom = Random(rng);
-        if (CacheSettled(position, hit.geometricNormal, viewer, levelRandom) && (Hash(index.x + index.y * 64u + frame.frameIndex) & 15u) != 0u) { return; }
+        if (CacheSettled(position, hit.geometricNormal, side, viewer, levelRandom) && (Hash(index.x + index.y * 64u + frame.frameIndex) & 15u) != 0u) { return; }
         Bounce ignored;
         float2 rotation = float2(Random(rng), Random(rng));
         SH sh = GatherSH(tlas, gbuffer, position, hit.normal, hit.geometricNormal, viewer, 2u, rotation, rng, ignored);
-        CacheAccumulate(position, hit.geometricNormal, viewer, sh, levelRandom, float2(Random(rng), Random(rng)));
+        CacheAccumulate(position, hit.geometricNormal, side, viewer, sh, levelRandom, float2(Random(rng), Random(rng)));
         return;
     }
 
@@ -1309,6 +1393,22 @@ void Trace(uint mode, uint2 index, uint dispatchWidth)
         return;
     }
     float3 viewer = frame.views[viewIndex].position.xyz;
+    bool glow = AvatarGlow(), unreached = Unreached(surface.position);
+    if ((glow || unreached) && mode == 0) { return; }
+    bool baked = (frame.flags & FLAG_BAKED_HYBRID) != 0 && surface.receive < 0.5;
+    // Its own occlusion is the one thing a pixel no avatar lights still shows.
+    bool shaded = !glow && !baked && frame.aoRadius > 0.0 && frame.aoIntensity > 0.0;
+    if ((unreached && !shaded) || (glow && (frame.emitterCount == 0 || GridNoEmitters(LoadGridCell(surface.position), 0u))))
+    {
+        // No avatar's light reaches this pixel: the picture stays as it was drawn.
+        RWByteAddressBuffer reservoirs = ResourceDescriptorHeap[frame.contextBase + CTX_RESERVOIR_SCRATCH];
+        uint at = pixel.y * frame.width * frame.viewCount + pixel.x;
+        reservoirs.Store4(at * RESERVOIR_SCRATCH_STRIDE, uint4(0u, 0u, 0u, 0u));
+        reservoirs.Store4(at * RESERVOIR_SCRATCH_STRIDE + 16u, uint4(0u, 0u, 0u, 0u));
+        if (GI_KERNEL) { reservoirs.Store4(GiScratch(at) + 16u, uint4(0u, 0u, 0u, 0u)); }
+        output[pixel] = float4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
     float3 geometric = PrimaryGeometric(gbuffer, pixel, local, viewIndex, surface);
     uint rng = Hash(pixel.x + pixel.y * 65536u) ^ Hash(frame.frameIndex * 7919u + (mode == 0 ? 17u : 91u));
     float3 toViewer = normalize(viewer - surface.position);
@@ -1318,16 +1418,16 @@ void Trace(uint mode, uint2 index, uint dispatchWidth)
     if (mode != 0) { avatarPixel = PrimarySurface(tlas, viewer, surface, geometric); }
     else if (listed && !ReusePrimary(pixel, surface, geometric, origin)) { PrimarySurface(tlas, viewer, surface, geometric); }
 
-    bool baked = (frame.flags & FLAG_BAKED_HYBRID) != 0 && surface.receive < 0.5;
     if (mode == 0)
     {
         if (baked) { return; }
         float3 position = origin, normal = surface.normal, plane = geometric;
+        uint side = 0u;
         uint vertices = clamp(frame.bounces & 0xffu, 1u, 4u);
         for (uint v = 0; v < vertices; v++)
         {
             float levelRandom = Random(rng);
-            if (!(listed && v == 0u) && CacheSettled(position, plane, viewer, levelRandom) && (Hash(pixel.x * 31u + pixel.y * 17u + frame.frameIndex) & 15u) != 0u) { break; }
+            if (!(listed && v == 0u) && CacheSettled(position, plane, side, viewer, levelRandom) && (Hash(pixel.x * 31u + pixel.y * 17u + frame.frameIndex) & 15u) != 0u) { break; }
             if (!listed)
             {
                 RWByteAddressBuffer rows = ResourceDescriptorHeap[frame.contextBase + CTX_UPDATE_LIST];
@@ -1339,21 +1439,22 @@ void Trace(uint mode, uint2 index, uint dispatchWidth)
             Bounce next;
             float2 rotation = v == 0 ? BlueNoise2(index, 4u, frame.frameIndex) : float2(Random(rng), Random(rng));
             SH sh = GatherSH(tlas, gbuffer, position, normal, plane, viewer, v == 0 ? max(frame.samples, 2u) : 2u, rotation, rng, next);
-            CacheAccumulate(position, plane, viewer, sh, levelRandom, float2(Random(rng), Random(rng)));
+            CacheAccumulate(position, plane, side, viewer, sh, levelRandom, float2(Random(rng), Random(rng)));
             if (!next.hit || next.terminal) { break; }
             position = next.position;
             normal = next.normal;
             plane = next.geometric;
+            side = next.side;
         }
         return;
     }
 
     float3 emitted = 0.0;
-    uint avatarRays = frame.bounces >> 8;
-    bool direct = avatarPixel && avatarRays > 0u && !baked;
+    uint avatarRays = glow ? max(frame.bounces >> 8, clamp(frame.samples / 2u, 1u, 4u)) : frame.bounces >> 8;
+    bool direct = (avatarPixel || glow) && avatarRays > 0u && !baked;
     float nearRadius = baked || direct ? 1e9 : CacheCellSize(surface.position, viewer) * 3.0;
-    uint part = direct ? 0u : 1u;
-    bool restir = GI_KERNEL && (frame.flags & FLAG_RESTIR_GI) != 0 && !baked && !direct;
+    uint part = direct || glow ? 0u : 1u;
+    bool restir = GI_KERNEL && (frame.flags & FLAG_RESTIR_GI) != 0 && !baked && !direct && !unreached;
     // The emitter reservoir's reprojection search is reused by the indirect reservoir. It stays where the
     // emitter pass always ran it: hoisting it above the candidate loop costs the kernel registers.
     uint2 previousQ = 0;
@@ -1362,7 +1463,7 @@ void Trace(uint mode, uint2 index, uint dispatchWidth)
         RWByteAddressBuffer reservoirs = ResourceDescriptorHeap[frame.contextBase + CTX_RESERVOIR_SCRATCH];
         LightCandidate chosen = (LightCandidate)0;
         float chosenTarget = 0.0, wsum = 0.0, count = 0.0;
-        if (frame.emitterCount > 0)
+        if (frame.emitterCount > 0 && !unreached)
         {
             GridCell g = LoadGridCell(origin);
             float reach = min(nearRadius, EMITTER_CONTACT);
@@ -1426,6 +1527,7 @@ void Trace(uint mode, uint2 index, uint dispatchWidth)
         reservoirs.Store4(GiScratch(pixel.y * frame.width * frame.viewCount + pixel.x) + 16u, uint4(0u, 0u, 0u, 0u));
     }
 
+    if (baked && glow) { output[pixel] = float4(0.0, 0.0, 0.0, 1.0); return; }
     if (baked)
     {
         float3 added = 0.0;
@@ -1440,8 +1542,8 @@ void Trace(uint mode, uint2 index, uint dispatchWidth)
             ray.Direction = direction;
             ray.TMin = 0.0;
             ray.TMax = min(frame.maxDistance, 6.0);
-            HitObj h = TraceClosest(tlas, MASK_DYNAMIC, ray);
-            if (!h.IsHit()) { continue; }
+            HitObj h = TraceClosest(tlas, AvatarsOnly() ? MASK_AVATAR : MASK_DYNAMIC, ray);
+            if (!h.IsHit() || OccludedBy(tlas, MASK_WORLD, origin, direction, max(h.GetRayTCurrent() * 0.999 - frame.normalBias, 0.0))) { continue; }
             Hit hit = ResolveHit(h, 0.35);
             Material material = LoadMaterial(hit.materialIndex);
             float4 baseColor = material.baseColor * SampleTexture(material.baseTexture, hit.uv0, material.baseST, hit.lod, 512.0);
@@ -1453,8 +1555,8 @@ void Trace(uint mode, uint2 index, uint dispatchWidth)
             }
             float3 hitOrigin = hit.position + hit.geometricNormal * frame.normalBias;
             float coverage;
-            float3 lit = HitLighting(tlas, hitOrigin, hit.position, hit.normal, hit.geometricNormal, viewer, true, rng, coverage);
-            added += ClampFirefly(own + albedo * lit);
+            if ((material.flags & MATERIAL_UNLIT) != 0u) { added += ClampFirefly(own + baseColor.rgb); }
+            else { added += ClampFirefly(own + albedo * HitLighting(tlas, hitOrigin, hit.position, hit.normal, hit.geometricNormal, CacheSide(hit, material), viewer, true, rng, coverage)); }
             blocked += saturate(1.0 - h.GetRayTCurrent() / 6.0);
         }
         added /= dynamicRays;
@@ -1470,7 +1572,7 @@ void Trace(uint mode, uint2 index, uint dispatchWidth)
 
     // With ReSTIR GI the indirect light is added by the spatial pass; here only far emitters, which the
     // gather ray leaves to light sampling, the same split the fresh-ray path below makes.
-    float4 cached = direct || restir ? float4(0.0, 0.0, 0.0, 1.0) : CacheLookup(surface.position, geometric, viewer, BlueNoise1(pixel, 0u, frame.frameIndex));
+    float4 cached = direct || restir || unreached ? float4(0.0, 0.0, 0.0, 1.0) : CacheLookup(surface.position, geometric, 0u, viewer, BlueNoise1(pixel, 0u, frame.frameIndex));
     float3 irradiance = restir ? FarLight(tlas, origin, surface.normal, nearRadius, rng) : cached.rgb;
     // One loop serves the reservoir's gather ray, avatar pixels and pixels the cache does not cover yet, so the
     // path tracer is inlined once; every extra copy costs the whole kernel registers and occupancy.
@@ -1492,7 +1594,7 @@ void Trace(uint mode, uint2 index, uint dispatchWidth)
     else if (direct) { irradiance = traced / max(rays, 1u); }
     else if (rays > 0) { irradiance = lerp(traced / rays + FarLight(tlas, origin, surface.normal, nearRadius, rng), cached.rgb, saturate(cached.a * 2.0)); }
 
-    if ((frame.flags & FLAG_PROBES) != 0 && !direct && !restir)
+    if ((frame.flags & FLAG_PROBES) != 0 && !direct && !restir && !unreached)
     {
         RWByteAddressBuffer probes = ResourceDescriptorHeap[frame.contextBase + CTX_PROBES + frame.historyWrite];
         uint tilesPerView = (frame.width + PROBE_TILE - 1u) / PROBE_TILE, tilesY = (frame.height + PROBE_TILE - 1u) / PROBE_TILE;
@@ -1523,7 +1625,7 @@ void Trace(uint mode, uint2 index, uint dispatchWidth)
     float grazing = saturate(dot(geometric, toViewer) * 6.0);
     float occlusion = 0.0;
     uint aoRays = 2;
-    if (frame.aoRadius > 0.0)
+    if (frame.aoRadius > 0.0 && !glow)
     {
         for (uint s = 0; s < aoRays; s++)
         {
