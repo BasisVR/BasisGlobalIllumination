@@ -5,6 +5,7 @@ using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
+using UnityEngine.Rendering.RenderGraphModule.Util;
 using UnityEngine.Rendering.UnifiedRayTracing;
 using UnityEngine.Rendering.Universal;
 
@@ -15,7 +16,7 @@ using UnityEngine.Rendering.Universal;
 public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
 {
     public static Vector2Int LastSourceSize;
-    public const int PassTemporal = 0, PassBlur = 1, PassComposite = 2, PassDebug = 3, PassCopyColor = 4, PassCompositeSurface = 15, PassSurfaceDepth = 16, PassCompositeUnknownSurface = 17, PassUpscale = 18;
+    public const int PassTemporal = 0, PassBlur = 1, PassComposite = 2, PassDebug = 3, PassCopyColor = 4, PassCompositeSurface = 15, PassSurfaceDepth = 16, PassCompositeUnknownSurface = 17, PassUpscale = 18, PassDrawnLight = 19, PassCompositeOnce = 20;
     public const int PassSpecularUpsample = 5;
     public const int PassCoarseSeed = 6, PassCoarseReduce = 7;
     public const int PassLightmapMask = 8;
@@ -43,7 +44,7 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
     public const float RayTemporalResponseScale = 0.35f;
 
     public static int FrameOffset;
-    private enum Stage { CopyColor, Trace, Temporal, Blur, Composite, RayPrepass, RayResolve, Coarse, LightmapMask, Cascade, Surface, Upscale }
+    private enum Stage { DrawnLight, CopyColor, Trace, Temporal, Blur, Composite, RayPrepass, RayResolve, Coarse, LightmapMask, Cascade, Surface, Upscale }
     public static bool TemporalUpsample = true;
     public static bool MirrorFootprint = true;
 
@@ -83,6 +84,9 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
         public TextureHandle surface;
         public bool surfaceValid;
         public bool sharedConstants;
+        public bool guessedSurface, drawnLight;
+        public TextureHandle drawnPicture;
+        public Vector4 drawnParams;
         public float skipEye;
         public RendererListHandle surfaceBatched;
         public bool surfaceBatchedValid;
@@ -116,7 +120,7 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
         // Which halves of the structure this trace may hit. The structure can hold more than this effect
         // asked for - it is shared with ambient occlusion, which answers the same question differently -
         // so the ray narrows it rather than the contents.
-        public int traceMask;
+        public int traceMask, sources;
         public int width, height;
         // The kernel serves both gathers from one entry point, and the two passes that use it want different
         // halves. Render graph pools this object and does not clear it between frames, so both flags are
@@ -145,6 +149,12 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
     private static readonly int idSurface = Shader.PropertyToID("_BasisGISurface");
     private static readonly int idSurfaceValid = Shader.PropertyToID("_BasisGISurfaceValid");
     private static readonly int idSurfaceTexelSize = Shader.PropertyToID("_BasisGISurfaceTexelSize");
+    private static readonly int idSurfaceGuess = Shader.PropertyToID("_BasisGISurfaceGuess");
+    private static readonly int idDrawnLight = Shader.PropertyToID("_BasisGIDrawnLight");
+    private static readonly int idDrawnPicture = Shader.PropertyToID("_BasisGIPicture");
+    private static readonly int idDrawnParams = Shader.PropertyToID("_BasisGIDrawnParams");
+    private static readonly int idDrawnTexelSize = Shader.PropertyToID("_BasisGIDrawnTexelSize");
+    private static readonly int idDrawnNormals = Shader.PropertyToID("_BasisGIDrawnNormals");
     private static readonly int idLightmapMask = Shader.PropertyToID("_BasisGILightmapMask");
     private static readonly int idLightmapParams = Shader.PropertyToID("_BasisGILightmapParams");
     private static readonly int idLightmapMaskForce = Shader.PropertyToID("_BasisGILightmapMaskForce");
@@ -203,6 +213,7 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
     private static readonly int idRtViewCount = Shader.PropertyToID("_BasisGIRtViewCount");
     private static readonly int idRtFrameIndex = Shader.PropertyToID("_BasisGIRtFrameIndex");
     private static readonly int idRtTraceMask = Shader.PropertyToID("_BasisGIRtTraceMask");
+    private static readonly int idRtSources = Shader.PropertyToID("_BasisGIRtSources");
     private const string RtAccelName = "_BasisGIRtAccel";
 
     [NoAutoStaticsCleanup] private static readonly ProfilingSampler samplerRayPrepass = new ProfilingSampler("Basis GI Ray Prepass");
@@ -375,6 +386,11 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
             return;
         }
         if (!resourceData.cameraColor.IsValid() || !resourceData.cameraDepthTexture.IsValid()) { return; }
+        if (settings.AvatarsOnly && settings.IsExternal() && BasisExternalRayTracer.NoAvatarLights(cameraData.camera, cameraData.camera.transform.position, settings))
+        {
+            ReleaseWorldIfAllocated();
+            return;
+        }
 
         if (invocationFrame != Time.frameCount) { invocationFrame = Time.frameCount; invocationCount = 0; }
         invocationCount++;
@@ -392,7 +408,8 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
         BasisGlobalIlluminationHistory.Key historyKey = BasisGlobalIlluminationHistory.ComputeKey(camera, cameraData.xr);
         BasisGlobalIlluminationHistory history = BasisGlobalIlluminationHistory.Get(historyKey);
         bool resetHistory = camera != null && camera.TryGetComponent(out UniversalAdditionalCameraData additionalCameraData) && additionalCameraData.resetHistory;
-        bool contiguous = history.Contiguous(frame) && !resetHistory;
+        bool contiguous = history.Contiguous(frame) && !resetHistory && history.LightSources == settings.LightSources;
+        history.LightSources = settings.LightSources;
         history.EnsureAllocated(descriptor, tracedWidth, tracedHeight);
         bool historyValid = settings.temporalFilter && history.Valid && contiguous;
 
@@ -445,6 +462,11 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
         externalDisplayJitter = history.DisplayJitter;
         upscale &= external;
         bool rayTraced = !external && settings.IsRayTraced() && PrepareRayTracing(settings, camera, CameraPosition, frame);
+        if (rayTraced && settings.AvatarGlowOnly && !BasisGlobalIlluminationRayTracer.Instance.Scene.AvatarGlows(frame))
+        {
+            ReleaseWorldIfAllocated();
+            return;
+        }
         float obscuranceIntensity = BasisGlobalIlluminationFeature.ExternalAmbientOcclusionActive?.Invoke(camera) == true
             ? 0f
             : settings.obscuranceIntensity;
@@ -454,12 +476,13 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
         // handle rather than the intent: with the keyword on and no texture bound the sample reads zero,
         // which is full suppression everywhere - exactly the fail-dangerous direction the mask's clear-to-
         // one polarity exists to rule out.
-        TextureHandle lightmapMask = (settings.lightmappedReceive < 1f || settings.IsExternalBaked()) && (SceneHasLightmaps() || LightmapMaskForcedValue >= 0f)
+        TextureHandle drawnLight = external ? RecordDrawnLight(renderGraph, frameData, resourceData, cameraData, descriptor, normals) : TextureHandle.nullHandle;
+        TextureHandle lightmapMask = !external && (settings.lightmappedReceive < 1f || settings.IsExternalBaked()) && (SceneHasLightmaps() || LightmapMaskForcedValue >= 0f)
             ? RecordLightmapMask(renderGraph, frameData, resourceData, cameraData, descriptor, tracedWidth, tracedHeight)
             : TextureHandle.nullHandle;
         CoreUtils.SetKeyword(material, "_BASISGI_LIGHTMAP_MASK", lightmapMask.IsValid());
         bool alternateEyes = settings.alternateEyes && historyValid;
-        TextureHandle surface = RecordSurface(renderGraph, frameData, resourceData, cameraData, settings, descriptor);
+        TextureHandle surface = RecordSurface(renderGraph, frameData, resourceData, cameraData, settings, descriptor, external);
 
         // Declared out here because the temporal filter runs in both modes and wants it whenever the screen
         // space gather built it. The ray traced mode reconstructs its own positions and never asks.
@@ -501,7 +524,7 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
         if (external)
         {
             ReleaseWorldIfAllocated();
-            traced = RecordExternal(renderGraph, resourceData, cameraData, surface, normals, lightmapMask, externalMotion, tracedWidth, tracedHeight, descriptor, indirectDescriptor);
+            traced = RecordExternal(renderGraph, resourceData, cameraData, surface, normals, drawnLight, externalMotion, tracedWidth, tracedHeight, descriptor, indirectDescriptor);
         }
         else if (rayTraced)
         {
@@ -655,13 +678,36 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
         }
         else { history.UpscaleValid = false; }
 
+        bool once = drawnLight.IsValid() && surface.IsValid() && DebugView == BasisGlobalIlluminationDebugView.None;
+        TextureHandle picture = TextureHandle.nullHandle;
+        if (once)
+        {
+            TextureDesc pictureDescriptor = renderGraph.GetTextureDesc(resourceData.cameraColor);
+            pictureDescriptor.name = "_BasisGIPicture";
+            pictureDescriptor.msaaSamples = MSAASamples.None;
+            pictureDescriptor.bindTextureMS = false;
+            pictureDescriptor.clearBuffer = false;
+            pictureDescriptor.filterMode = FilterMode.Point;
+            picture = renderGraph.CreateTexture(pictureDescriptor);
+            renderGraph.AddBlitPass(resourceData.cameraColor, picture, Vector2.one, Vector2.zero, passName: "Basis GI Picture");
+        }
+
         using (IRasterRenderGraphBuilder builder = renderGraph.AddRasterRenderPass("Basis GI Composite", out PassData passData, samplerComposite))
         {
             passData.stage = Stage.Composite;
             passData.material = material;
             passData.sharedConstants = external;
             if (external) { Configure(passData, settings, tracedWidth, tracedHeight, descriptor, emitterCount, sky); passData.upsampleParams = new Vector4(1f, upscaled ? 1f : 0f, externalDisplayJitter.x, externalDisplayJitter.y); }
-            passData.materialPass = DebugView != BasisGlobalIlluminationDebugView.None ? PassDebug : (surface.IsValid() ? PassCompositeSurface : PassComposite);
+            passData.materialPass = DebugView != BasisGlobalIlluminationDebugView.None ? PassDebug : once ? PassCompositeOnce : (surface.IsValid() ? PassCompositeSurface : PassComposite);
+            passData.drawnLight = once;
+            if (once)
+            {
+                passData.lightmapMask = drawnLight;
+                passData.drawnPicture = picture;
+                passData.drawnParams = new Vector4(DrawnShare(settings), ProbesHoldOnlySky() ? 1f : 0f, BasisExternalRayTracer.Scene?.Arrived ?? 1f, 0f);
+                builder.UseTexture(drawnLight);
+                builder.UseTexture(picture);
+            }
             passData.surface = surface;
             passData.surfaceValid = surface.IsValid();
             if (surface.IsValid()) { builder.UseTexture(surface); }
@@ -677,7 +723,7 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
             passData.tracedNormal = tracedNormal;
             passData.tracedNormalValid = tracedNormal.IsValid();
             if (tracedNormal.IsValid()) { builder.UseTexture(tracedNormal); }
-            passData.lightmapMask = lightmapMask;
+            if (!once) { passData.lightmapMask = lightmapMask; }
             passData.lightmapMaskValid = lightmapMask.IsValid();
             passData.lightmapParams = new Vector4(external && settings.IsExternalBaked() ? 1f : settings.lightmappedReceive, 0f, 0f, 0f);
             builder.SetRenderAttachment(resourceData.cameraColor, 0, AccessFlags.ReadWrite);
@@ -823,6 +869,7 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
             data.viewCount = viewCount;
             data.frameIndex = frame % 64;
             data.traceMask = settings.TraceCategories;
+            data.sources = settings.LightSources;
             data.width = tracedWidth;
             data.height = tracedHeight;
 
@@ -886,6 +933,11 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
         shader.SetBufferParam(cmd, idRtIndices, scene.IndexBuffer);
         shader.SetBufferParam(cmd, idRtNormals, scene.NormalBuffer);
         shader.SetBufferParam(cmd, idRtLights, tracer.Lights.Buffer);
+        scene.Cutouts.Upload(cmd);
+        shader.SetBufferParam(cmd, BasisTraceCutouts.InstancesId, scene.Cutouts.Instances);
+        shader.SetBufferParam(cmd, BasisTraceCutouts.UvsId, scene.Cutouts.Uvs);
+        shader.SetTextureParam(cmd, BasisTraceCutouts.MasksId, scene.Cutouts.Masks);
+        shader.SetIntParam(cmd, BasisTraceCutouts.CountId, scene.Cutouts.Count);
 
         shader.SetVectorParam(cmd, idRtReference, data.reference);
         shader.SetVectorParam(cmd, idRtSize, data.size);
@@ -907,6 +959,7 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
         shader.SetIntParam(cmd, idRtViewCount, data.viewCount);
         shader.SetIntParam(cmd, idRtFrameIndex, data.frameIndex);
         shader.SetIntParam(cmd, idRtTraceMask, data.traceMask);
+        shader.SetIntParam(cmd, idRtSources, data.sources);
 
         GraphicsBuffer scratch = tracer.Context.GetTraceScratch(data.width, data.height, data.viewCount);
         shader.Dispatch(cmd, scratch, (uint)data.width, (uint)data.height, (uint)data.viewCount);
@@ -995,7 +1048,7 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
     }
 
     private TextureHandle RecordSurface(RenderGraph renderGraph, ContextContainer frameData, UniversalResourceData resourceData,
-        UniversalCameraData cameraData, BasisGlobalIlluminationSettings settings, in RenderTextureDescriptor descriptor)
+        UniversalCameraData cameraData, BasisGlobalIlluminationSettings settings, in RenderTextureDescriptor descriptor, bool guessed)
     {
         if (surfaceShader == null || !settings.surfaceColour) { return TextureHandle.nullHandle; }
         UniversalRenderingData renderingData = frameData.Get<UniversalRenderingData>();
@@ -1085,6 +1138,7 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
         using (IRasterRenderGraphBuilder builder = renderGraph.AddRasterRenderPass("Basis GI Surface Colour", out PassData passData, samplerSurface))
         {
             passData.stage = Stage.Surface;
+            passData.guessedSurface = guessed;
             passData.material = material;
             passData.lightmapRenderers = rendererList;
             passData.surfaceBatched = batchedList;
@@ -1105,6 +1159,65 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
             builder.SetRenderFunc((PassData data, RasterGraphContext context) => Execute(data, context));
         }
         return surface;
+    }
+
+    private static float DrawnShare(BasisGlobalIlluminationSettings settings) => settings.AvatarsOnly ? 0f : Mathf.Clamp01(settings.intensity) * Mathf.Clamp01(settings.fallbackIntensity);
+
+    /// <summary>
+    /// Whether the probes the scene is drawn with hold the sky's light and nothing else, all of which the rays find. Baked probes also hold
+    /// lamps that exist only in the bake, so there the drawn light has to stay.
+    /// </summary>
+    private static bool ProbesHoldOnlySky()
+    {
+        if (ProbeReferenceVolume.instance.isInitialized && ProbeReferenceVolume.instance.DataHasBeenLoaded()) { return false; }
+        LightProbes probes = LightmapSettings.lightProbes;
+        return probes == null || probes.count == 0;
+    }
+
+    private TextureHandle RecordDrawnLight(RenderGraph renderGraph, ContextContainer frameData, UniversalResourceData resourceData,
+        UniversalCameraData cameraData, in RenderTextureDescriptor descriptor, TextureHandle normals)
+    {
+        UniversalRenderingData renderingData = frameData.Get<UniversalRenderingData>();
+        TextureHandle drawn = renderGraph.CreateTexture(new TextureDesc(descriptor.width, descriptor.height)
+        {
+            format = GraphicsFormat.R16G16B16A16_SFloat,
+            dimension = descriptor.dimension,
+            slices = Mathf.Max(1, descriptor.volumeDepth),
+            msaaSamples = MSAASamples.None,
+            clearBuffer = true,
+            clearColor = Color.black,
+            filterMode = FilterMode.Point,
+            wrapMode = TextureWrapMode.Clamp,
+            name = "_BasisGIDrawnLight"
+        });
+
+        EnsureLightmapMaskTags();
+        DrawingSettings drawing = new DrawingSettings(lightmapMaskTags[0], new SortingSettings(cameraData.camera) { criteria = SortingCriteria.CommonOpaque })
+        {
+            overrideMaterial = material,
+            overrideMaterialPassIndex = PassDrawnLight,
+            perObjectData = PerObjectData.Lightmaps | PerObjectData.LightProbe,
+            enableInstancing = true
+        };
+        for (int index = 1; index < lightmapMaskTags.Length; index++) { drawing.SetShaderPassName(index, lightmapMaskTags[index]); }
+        RendererListHandle rendererList = renderGraph.CreateRendererList(new RendererListParams(renderingData.cullResults, drawing, new FilteringSettings(RenderQueueRange.opaque)));
+
+        using (IRasterRenderGraphBuilder builder = renderGraph.AddRasterRenderPass("Basis GI Drawn Light", out PassData passData, samplerLightmapMask))
+        {
+            passData.stage = Stage.DrawnLight;
+            passData.material = material;
+            passData.lightmapRenderers = rendererList;
+            passData.normals = normals;
+            passData.tracedTexelSize = new Vector4(1f / descriptor.width, 1f / descriptor.height, descriptor.width, descriptor.height);
+            builder.SetRenderAttachment(drawn, 0, AccessFlags.Write);
+            builder.UseRendererList(rendererList);
+            builder.UseTexture(resourceData.cameraDepthTexture);
+            if (normals.IsValid()) { builder.UseTexture(normals); }
+            builder.AllowPassCulling(false);
+            builder.AllowGlobalStateModification(true);
+            builder.SetRenderFunc((PassData data, RasterGraphContext context) => Execute(data, context));
+        }
+        return drawn;
     }
 
     private TextureHandle RecordLightmapMask(RenderGraph renderGraph, ContextContainer frameData, UniversalResourceData resourceData,
@@ -1388,6 +1501,7 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
                 break;
             case Stage.Surface:
                 cmd.SetGlobalVector(idSurfaceTexelSize, data.tracedTexelSize);
+                cmd.SetGlobalFloat(idSurfaceGuess, data.guessedSurface ? 0.25f : 0f);
                 cmd.DrawRendererList(data.lightmapRenderers);
                 if (data.surfaceBatchedValid || data.surfaceTaggedValid)
                 {
@@ -1400,6 +1514,13 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
                 // Geometry, not a fullscreen blit. The texel size is bound here rather than inherited so
                 // this pass does not depend on which stage happened to run before it.
                 cmd.SetGlobalVector(idTracedTexelSize, data.tracedTexelSize);
+                cmd.SetGlobalFloat(idLightmapMaskForce, LightmapMaskForcedValue);
+                cmd.DrawRendererList(data.lightmapRenderers);
+                return;
+            case Stage.DrawnLight:
+                cmd.SetGlobalVector(idDrawnTexelSize, data.tracedTexelSize);
+                cmd.SetGlobalFloat(idDrawnNormals, data.normals.IsValid() ? 1f : 0f);
+                if (data.normals.IsValid()) { cmd.SetGlobalTexture(idNormals, data.normals); }
                 cmd.SetGlobalFloat(idLightmapMaskForce, LightmapMaskForcedValue);
                 cmd.DrawRendererList(data.lightmapRenderers);
                 return;
@@ -1467,6 +1588,13 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
                 cmd.SetGlobalTexture(idStats, data.stats);
                 cmd.SetGlobalFloat(idStatsValid, data.statsValid ? 1f : 0f);
                 BindTracedNormal(cmd, data);
+                if (data.drawnLight)
+                {
+                    cmd.SetGlobalTexture(idDrawnLight, data.lightmapMask);
+                    cmd.SetGlobalTexture(idDrawnPicture, data.drawnPicture);
+                    cmd.SetGlobalVector(idDrawnParams, data.drawnParams);
+                    cmd.SetGlobalVector(idLightmapParams, data.lightmapParams);
+                }
                 if (data.lightmapMaskValid)
                 {
                     cmd.SetGlobalTexture(idLightmapMask, data.lightmapMask);

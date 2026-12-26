@@ -33,8 +33,13 @@
 #define FLAG_MOTION 512
 #define FLAG_BAKED_HYBRID 256
 #define FLAG_RESTIR_GI 1024
-#define MASK_DYNAMIC 2
-#define MASK_VISIBLE 0xFB
+#define FLAG_AVATARS_ONLY 2048
+#define FLAG_AVATAR_GLOW 4096
+#define MASK_DYNAMIC 0x22
+#define MASK_AVATAR 0x20
+#define MASK_WORLD 0x40
+#define MASK_VISIBLE 0x63
+#define MASK_SHADOW 0x36
 #define HEAP_DIRTY 56
 #define HEAP_RING 9
 #define HEAP_BOUNDS 54
@@ -83,6 +88,10 @@ struct Frame
     uint dirtyCount;
     float4 ambient[7];
     View views[2];
+    int avatarCount;
+    float glowReach, glowPower;
+    uint avatarPad;
+    float4 avatarBoxes[64];
     uint slot, gbufferIndex, historyRead, historyWrite;
     float deltaTime;
     uint debugView, frameIndex, contextBase;
@@ -265,7 +274,7 @@ bool PreviousPixel(float3 position, float2 motion, uint2 local, uint viewIndex, 
 
 float HistoryTolerance(float3 position, float range, float2 previousPixel, uint viewIndex)
 {
-    float tolerance = max(0.03, range * 0.02);
+    float tolerance = max(0.015, range * 0.007);
     if ((frame.flags & FLAG_MOTION) == 0) { return tolerance; }
     float4 clip = mul(frame.views[viewIndex].previousViewProjection, float4(position, 1.0));
     if (clip.w <= 1e-4) { return tolerance; }

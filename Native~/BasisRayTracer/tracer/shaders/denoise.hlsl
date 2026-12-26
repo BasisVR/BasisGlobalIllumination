@@ -209,6 +209,8 @@ void Temporal(uint3 id : SV_DispatchThreadID)
     float4 blended = weightSum > 1e-3 ? lerp(previous, current, alpha) : current;
     float variance = max(m.y - m.x * m.x, 0.0);
     if (length < 4.0) { variance = max(variance, nLumSigma * nLumSigma * (4.0 / length)); }
+    // What is left of the noise in the mean. Twice the share of independent frames: reservoirs carry samples from frame to frame.
+    variance *= 2.0 / length;
 #ifdef REFERENCE
     blended = radiance[pixel];
 #endif
@@ -258,36 +260,42 @@ void Wavelet(uint3 id : SV_DispatchThreadID)
     float lc = Luminance(centre.rgb);
     float sigmaL = 4.0 * sqrt(variance) + 1e-3;
     float distance = length(position);
-    float planeScale = max(0.02, distance * 0.015) * step;
+    float planeScale = max(0.005, distance * 0.004) * step;
     float inversePlane = 1.0 / planeScale, inverseSigma = 1.0 / sigmaL;
 
     float4 sum = centre;
     float weightSum = 1.0;
     float support = 0.0, around = -1.0;
     static const float kernel[3] = { 1.0, 2.0 / 3.0, 1.0 / 6.0 };
-    [unroll] for (int y = -2; y <= 2; y++)
+    // The taps two by two, one each side of the centre: over a ramp of light the pair lies evenly about it and is weighed by its mean.
+    // Weighed one by one, a soft shadow's edge gathers to the side it is nearer to and stands as steps.
+    [unroll] for (uint pair = 13; pair < 25; pair++)
     {
-        [unroll] for (int x = -2; x <= 2; x++)
+        int2 o = int2(pair % 5, pair / 5) - 2;
+        float k = kernel[abs(o.x)] * kernel[abs(o.y)];
+        float4 c[2] = { (float4)0.0, (float4)0.0 };
+        float2 w = 0.0, tl = lc;
+        [unroll] for (uint side = 0; side < 2; side++)
         {
-            if (x == 0 && y == 0) { continue; }
-            int2 local2 = int2(local) + int2(x, y) * step;
+            int2 local2 = int2(local) + (side == 0 ? o : -o) * step;
             if (any(local2 < 0) || local2.x >= int(frame.width) || local2.y >= int(frame.height)) { continue; }
             int2 tap = local2 + int2(viewIndex * frame.width, 0);
             uint4 tg = geometry[tap];
             if (tg.w == 0u) { continue; }
-            float4 c = source[tap];
+            c[side] = source[tap];
             float wn = saturate(dot(normal, CompactNormal(tg.w)));
             wn *= wn; wn *= wn; wn *= wn; wn *= wn; wn *= wn;
             float plane = abs(dot(f16tof32(tg.xyz) - position, normal)) * inversePlane;
-            float tl = Luminance(c.rgb);
-            float k = kernel[abs(x)] * kernel[abs(y)];
-            float w = k * wn * exp(-plane - abs(tl - lc) * inverseSigma);
-            sum += c * w;
-            weightSum += w;
+            tl[side] = Luminance(c[side].rgb);
+            w[side] = k * wn * exp(-plane);
             float same = plane < 2.0 ? k * wn : 0.0;
             support += same;
-            if (abs(x) <= 1 && abs(y) <= 1 && same < 0.5 * k) { around = max(around, tl); }
+            if (abs(o.x) <= 1 && abs(o.y) <= 1 && same < 0.5 * k) { around = max(around, tl[side]); }
         }
+        float paired = min(w.x, w.y) / max(max(w.x, w.y), 1e-6);
+        w *= exp(-lerp(abs(tl - lc), abs((tl.x + tl.y) * 0.5 - lc), paired) * inverseSigma);
+        sum += c[0] * w.x + c[1] * w.y;
+        weightSum += w.x + w.y;
     }
     float4 result = sum / weightSum;
     if (pass.d == 0u && support < 1.5 && around >= 0.0)

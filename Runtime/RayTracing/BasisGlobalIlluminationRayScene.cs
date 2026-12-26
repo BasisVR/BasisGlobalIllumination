@@ -150,6 +150,7 @@ public sealed partial class BasisGlobalIlluminationRayScene : IDisposable
         public int[] instanceIds;
         public uint[] masks;
         public bool isStatic, seen;
+        public int materialSignature;
         /// <summary>
         /// Which half of the room this is, remembered rather than re-derived because the renderer it came
         /// from may already be gone by the time the instance has to be re-registered.
@@ -312,6 +313,8 @@ public sealed partial class BasisGlobalIlluminationRayScene : IDisposable
     private bool everBuilt;
 
     public IRayTracingAccelStruct AccelerationStructure => accelStruct;
+    /// <summary>The holes in this structure's alpha tested surfaces, for every kernel that traces it.</summary>
+    public BasisTraceCutouts Cutouts { get; } = new BasisTraceCutouts();
     public GraphicsBuffer InstanceBuffer => instanceBuffer;
     public GraphicsBuffer NormalBuffer => normalArena.Buffer;
     public GraphicsBuffer IndexBuffer => indexArena.Buffer;
@@ -544,7 +547,9 @@ public sealed partial class BasisGlobalIlluminationRayScene : IDisposable
             EntityId id = renderer.GetEntityId();
             if (entries.TryGetValue(id, out Entry existing))
             {
-                if (existing.sourceMesh == mesh)
+                materialScratch.Clear();
+                renderer.GetSharedMaterials(materialScratch);
+                if (existing.sourceMesh == mesh && existing.materialSignature == BasisTraceCutouts.Signature(materialScratch))
                 {
                     existing.seen = true;
                     WriteMaterials(existing, settings);
@@ -660,6 +665,9 @@ public sealed partial class BasisGlobalIlluminationRayScene : IDisposable
         entry.handles = new int[subMeshCount];
         entry.instanceIds = new int[subMeshCount];
         entry.masks = new uint[subMeshCount];
+        materialScratch.Clear();
+        entry.renderer.GetSharedMaterials(materialScratch);
+        entry.materialSignature = BasisTraceCutouts.Signature(materialScratch);
         for (int index = 0; index < subMeshCount; index++)
         {
             entry.handles[index] = -1;
@@ -681,13 +689,14 @@ public sealed partial class BasisGlobalIlluminationRayScene : IDisposable
                     mask = entry.category,
                     instanceID = (uint)instanceId,
                     enableTriangleCulling = false,
-                    opaqueGeometry = true
+                    opaqueGeometry = !Cutouts.TryAdd(instanceId, mesh, index, BasisTraceCutouts.ForSubMesh(materialScratch, index))
                 };
                 entry.handles[index] = accelStruct.AddInstance(desc);
                 entry.masks[index] = entry.category;
             }
             catch (Exception)
             {
+                Cutouts.Remove(instanceId);
                 freeInstanceIds.Add(instanceId);
                 RemoveInstances(entry);
                 return false;
@@ -718,6 +727,7 @@ public sealed partial class BasisGlobalIlluminationRayScene : IDisposable
             if (entry.instanceIds[index] < 0) { continue; }
 
             instances[entry.instanceIds[index]] = default;
+            Cutouts.Remove(entry.instanceIds[index]);
             MarkInstanceDirty(entry.instanceIds[index]);
             freeInstanceIds.Add(entry.instanceIds[index]);
             entry.instanceIds[index] = -1;
@@ -854,6 +864,32 @@ public sealed partial class BasisGlobalIlluminationRayScene : IDisposable
         x += x >= 0f ? -fold : fold;
         y += y >= 0f ? -fold : fold;
         return new Vector3(x, y, z).normalized;
+    }
+
+    private int glowFrame = -1;
+    private bool avatarGlows;
+
+    /// <summary>Whether anything on an avatar in the structure glows, asked at most once a frame.</summary>
+    public bool AvatarGlows(int frame)
+    {
+        if (glowFrame == frame) { return avatarGlows; }
+        glowFrame = frame;
+        avatarGlows = false;
+        foreach (KeyValuePair<EntityId, ProxyEntry> pair in proxies) { if (Glows(pair.Value.instanceIds)) { avatarGlows = true; return true; } }
+        foreach (KeyValuePair<EntityId, Entry> pair in entries) { if (pair.Value.category == BasisTracedCategory.AvatarMesh && Glows(pair.Value.instanceIds)) { avatarGlows = true; return true; } }
+        return false;
+    }
+
+    private bool Glows(int[] ids)
+    {
+        if (ids == null) { return false; }
+        for (int index = 0; index < ids.Length; index++)
+        {
+            if (ids[index] < 0) { continue; }
+            Vector4 emission = instances[ids[index]].emission;
+            if (Mathf.Max(emission.x, Mathf.Max(emission.y, emission.z)) > 0.001f) { return true; }
+        }
+        return false;
     }
 
     private void WriteMaterials(Entry entry, in BasisGlobalIlluminationRaySceneSettings settings)
@@ -1431,6 +1467,7 @@ public sealed partial class BasisGlobalIlluminationRayScene : IDisposable
         normalArena.Dispose();
         indexArena.Dispose();
         textures.Dispose();
+        Cutouts.Dispose();
         instanceHighWater = 0;
     }
 }

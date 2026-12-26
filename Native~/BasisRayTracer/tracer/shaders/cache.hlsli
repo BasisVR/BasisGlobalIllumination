@@ -92,10 +92,14 @@ CacheFrame CacheLocate(float3 p, float3 n, float3 viewer, float rnd)
     return f;
 }
 
-CacheCell CacheKey(int3 q, uint level, uint axis)
+// The back of a surface that shows only its front keeps cells of its own. A ray can start inside a floor (the eye at its height, or in a
+// wall), and the black it finds there would otherwise lie half a cell under the floor and take half of its light.
+#define CACHE_BACK 0x1000u
+
+CacheCell CacheKey(int3 q, uint level, uint axis, uint side)
 {
     CacheCell c;
-    uint h = Hash(level * 8u + axis + 0x51ed27u);
+    uint h = Hash(level * 8u + axis + side + 0x51ed27u);
     h = Hash(h ^ asuint(q.x));
     h = Hash(h ^ asuint(q.y) * 0x85ebca6bu);
     h = Hash(h ^ asuint(q.z) * 0xc2b2ae35u);
@@ -172,7 +176,7 @@ void AddFixed(RWByteAddressBuffer b, uint offset, int3 q)
 
 bool ShFinite(SH s) { return all(isfinite(s.c0)) && all(isfinite(s.cx)) && all(isfinite(s.cy)) && all(isfinite(s.cz)) && all(isfinite(s.mean)); }
 
-void CacheAccumulate(float3 p, float3 n, float3 viewer, SH value, float rnd, float2 jitter)
+void CacheAccumulate(float3 p, float3 n, uint side, float3 viewer, SH value, float rnd, float2 jitter)
 {
     if (!ShFinite(value)) { return; }
     CacheFrame f = CacheLocate(p, n, viewer, rnd);
@@ -181,7 +185,7 @@ void CacheAccumulate(float3 p, float3 n, float3 viewer, SH value, float rnd, flo
     offset[axis == 0 ? 1u : 0u] = (jitter.x - 0.5) * 0.5 * f.size;
     offset[axis == 2 ? 1u : 2u] = (jitter.y - 0.5) * 0.5 * f.size;
     int3 q = int3(floor((p + offset) / f.size));
-    int index = CacheInsert(CacheKey(q, f.level, f.axis), (float3(q) + 0.5) * f.size, f.size);
+    int index = CacheInsert(CacheKey(q, f.level, f.axis, side), (float3(q) + 0.5) * f.size, f.size);
     if (index < 0) { return; }
     uint seed = Hash(asuint(jitter.x) ^ (asuint(jitter.y) * 0x9e3779b9u) ^ asuint(rnd));
     float3 dither = float3(Random(seed), Random(seed), Random(seed));
@@ -240,7 +244,7 @@ void CacheStoreSH(RWByteAddressBuffer b, uint o, SH s, float samples)
     b.Store4(o + 48, asuint(float4(samples, s.mean)));
 }
 
-float4 CacheLookup(float3 p, float3 n, float3 viewer, float rnd)
+float4 CacheLookup(float3 p, float3 n, uint side, float3 viewer, float rnd)
 {
     CacheFrame f = CacheLocate(p, n, viewer, rnd);
     RWByteAddressBuffer resolved = ResourceDescriptorHeap[HEAP_CACHE_RESOLVED];
@@ -252,7 +256,7 @@ float4 CacheLookup(float3 p, float3 n, float3 viewer, float rnd)
         float3 t = select(o != 0, f.fraction, 1.0 - f.fraction);
         float w = t.x * t.y * t.z;
         if (w <= 1e-4) { continue; }
-        int index = CacheFind(CacheKey(f.base + o, f.level, f.axis));
+        int index = CacheFind(CacheKey(f.base + o, f.level, f.axis, side));
         if (index < 0) { continue; }
         float samples;
         SH s = CacheLoadSH(resolved, uint(index) * CACHE_STRIDE, samples);

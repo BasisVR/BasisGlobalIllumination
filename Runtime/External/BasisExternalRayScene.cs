@@ -11,7 +11,7 @@ using UnityEngine.Rendering.Universal;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 
-public unsafe sealed class BasisExternalRayScene : IDisposable
+public unsafe sealed partial class BasisExternalRayScene : IDisposable
 {
     public enum JobKind { Vertices, Positions, Indices, Texture }
 
@@ -39,6 +39,8 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
         public bool defined, committed, posed, released;
         public int lastSeen, lastPosed, poseCopyFrame;
         public GraphicsBuffer poseCopy;
+        public Transform rig;
+        public Matrix4x4 posedInRig;
     }
 
     private sealed class TextureRecord
@@ -57,7 +59,7 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
         public GameObject gameObject;
         public MeshFilter filter;
         public MeshRecord mesh;
-        public Transform rootBone;
+        public Transform rootBone, rig;
         public Material[] materialRefs = Array.Empty<Material>();
         public int id, phase, slot = -1;
         public ShadowCastingMode shadowMode;
@@ -99,11 +101,13 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
     public int MaxTextureSize = 512;
     public int MaxSkinnedVerticesPerFrame = 524288;
     private const float AvatarMoveThreshold = 0.03f * 0.03f;
-    private readonly List<(MeshRecord mesh, uint instance, bool visible)> skinnedQueue = new List<(MeshRecord, uint, bool)>();
-    private Comparison<(MeshRecord mesh, uint instance, bool visible)> byPriority;
+    private readonly List<(MeshRecord mesh, uint instance, bool visible, int rig)> skinnedQueue = new List<(MeshRecord, uint, bool, int)>();
+    private readonly List<(int first, int count, int vertices, long priority)> rigQueue = new List<(int, int, int, long)>();
     private readonly Dictionary<long, (BasisExternalRayMaterial, uint, float, int)> materialCache = new Dictionary<long, (BasisExternalRayMaterial, uint, float, int)>();
     private readonly List<long> materialsGone = new List<long>();
     private LightmapData[] frameLightmaps = System.Array.Empty<LightmapData>();
+    private readonly Dictionary<Shader, bool> unlitShaders = new Dictionary<Shader, bool>();
+    private readonly ShaderTagId materialTypeTag = new ShaderTagId("UniversalMaterialType");
     private readonly Dictionary<Shader, bool> sharedTransformShaders = new Dictionary<Shader, bool>();
     public const int MaxMirrors = 8;
     public readonly Matrix4x4[] MirrorToLocal = new Matrix4x4[MaxMirrors];
@@ -151,8 +155,6 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
     private static readonly int idDissolveMask = Shader.PropertyToID("_DissolveMask"), idDissolveMaskUV = Shader.PropertyToID("_DissolveMaskUV"), idDissolveMaskInvert = Shader.PropertyToID("_DissolveMaskInvert"), idDissolveVertexColors = Shader.PropertyToID("_DissolveUseVertexColors");
     private static readonly int idDissolveContinuous = Shader.PropertyToID("_ContinuousDissolveEnabled"), idDissolveSoftness = Shader.PropertyToID("_DissolveSoftness"), idDissolveEdgeEnabled = Shader.PropertyToID("_DissolveEdgeEnabled"), idDissolveEdgeWidth = Shader.PropertyToID("_DissolveEdgeWidth");
     private static readonly int idMetallic = Shader.PropertyToID("_Metallic"), idSmoothness = Shader.PropertyToID("_Smoothness"), idGlossiness = Shader.PropertyToID("_Glossiness");
-    private static readonly Vector3[] ambientDirections = { Vector3.right, Vector3.left, Vector3.up, Vector3.down, Vector3.forward, Vector3.back };
-    private readonly Color[] ambientResults = new Color[6];
 
     public static uint FormatCode(VertexAttributeFormat format)
     {
@@ -169,10 +171,43 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
     }
 
     public BasisExternalRayScene() { UnityEngine.SceneManagement.SceneManager.sceneLoaded += OnSceneLoaded;
+        UnityEngine.SceneManagement.SceneManager.activeSceneChanged += OnWorldChanged;
         RenderPipelineManager.beginContextRendering += OnBeginContext; Application.onBeforeRender += ScheduleSpatial;
         pool = new NativeArray<PoolEntry>(1024, Allocator.Persistent); }
 
     private void OnSceneLoaded(UnityEngine.SceneManagement.Scene scene, UnityEngine.SceneManagement.LoadSceneMode mode) { resetCache = true; }
+
+    private const int SettleFrames = 12;
+    private const float ArriveSeconds = 1f, LongestArriveStep = 1f / 30f, LongestGather = 10f;
+    private bool gathered;
+    private int settledFrames;
+    private float arrived, gatheringSince = -1f;
+
+    /// <summary>How much of the traced light the picture takes. Rays through a world whose meshes are still being sent find the sky where its walls belong, so the light comes in over a second once they are there.</summary>
+    public float Arrived => arrived * arrived * (3f - 2f * arrived);
+
+    private void OnWorldChanged(UnityEngine.SceneManagement.Scene from, UnityEngine.SceneManagement.Scene to)
+    {
+        gathered = false;
+        settledFrames = 0;
+        arrived = 0f;
+        gatheringSince = -1f;
+    }
+
+    private void Arrive(int meshesLeft, bool sent)
+    {
+        if (arrived >= 1f) { return; }
+        float now = Time.realtimeSinceStartup;
+        if (gatheringSince < 0f) { gatheringSince = now; }
+        if (!gathered)
+        {
+            if (meshesLeft > 0 && (sent || UploadDeferred) && now - gatheringSince < LongestGather) { return; }
+            gathered = true;
+            resetCache = true;
+        }
+        if (settledFrames < SettleFrames) { settledFrames++; return; }
+        arrived = Mathf.Min(1f, arrived + Mathf.Min(Time.unscaledDeltaTime, LongestArriveStep) / ArriveSeconds);
+    }
 
     private void MarkDirty(Vector3 centre, float radius, bool soft = false, bool clear = false)
     {
@@ -183,9 +218,11 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
     public void Dispose()
     {
         UnityEngine.SceneManagement.SceneManager.sceneLoaded -= OnSceneLoaded;
+        UnityEngine.SceneManagement.SceneManager.activeSceneChanged -= OnWorldChanged;
         RenderPipelineManager.beginContextRendering -= OnBeginContext;
         Application.onBeforeRender -= ScheduleSpatial;
         DisposeSpatial();
+        DisposeTrees();
         changes.Dispose();
         if (slots.IsCreated) { slots.Dispose(); }
         if (pool.IsCreated) { pool.Dispose(); }
@@ -193,6 +230,8 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
         if (dirtyOut.IsCreated) { dirtyOut.Dispose(); }
         if (emitterOut.IsCreated) { emitterOut.Dispose(); }
         if (buildCounts.IsCreated) { buildCounts.Dispose(); }
+        if (glowOut.IsCreated) { glowOut.Dispose(); }
+        if (avatarBoxes.IsCreated) { avatarBoxes.Dispose(); }
         foreach (KeyValuePair<SkinnedMeshRenderer, MeshRecord> kv in skinnedMeshes) { kv.Value.poseCopy?.Dispose(); kv.Value.poseCopy = null; }
         foreach (GraphicsBuffer b in disposeNow) { b?.Dispose(); }
         foreach (GraphicsBuffer b in disposeNextFrame) { b?.Dispose(); }
@@ -437,37 +476,59 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
 
     private unsafe void PoseSkinned(BasisExternalRayInstance* instances)
     {
-        if (byPriority == null) { byPriority = (a, b) => Priority(b).CompareTo(Priority(a)); }
         SnapshotPoses();
-        skinnedQueue.Sort(byPriority);
+        // The meshes of one rig are posed together or not at all, so a body never stands in another frame's pose than the clothes over it.
+        skinnedQueue.Sort(byRig);
+        rigQueue.Clear();
+        int queued = skinnedQueue.Count;
+        for (int start = 0; start < queued;)
+        {
+            int end = start, vertices = 0;
+            long stale = 0;
+            bool visible = false;
+            for (; end < queued && skinnedQueue[end].rig == skinnedQueue[start].rig; end++)
+            {
+                MeshRecord mesh = skinnedQueue[end].mesh;
+                stale = Math.Max(stale, mesh.posed ? frameCount - mesh.lastPosed : int.MaxValue);
+                visible |= skinnedQueue[end].visible;
+                vertices += mesh.vertexCount;
+            }
+            if (visible || stale >= 8) { rigQueue.Add((start, end - start, vertices, visible ? stale * 8 : stale)); }
+            start = end;
+        }
+        rigQueue.Sort(byPriority);
         int budget = MaxSkinnedVerticesPerFrame;
         bool first = true;
-        foreach ((MeshRecord mesh, uint instance, bool visible) in skinnedQueue)
+        foreach ((int start, int count, int vertices, long _) in rigQueue)
         {
-            int stale = mesh.posed ? frameCount - mesh.lastPosed : int.MaxValue;
-            if (!visible && stale < 8) { continue; }
-            if (!first && mesh.vertexCount > budget) { continue; }
-            if (!UploadSkinnedPose(mesh)) { continue; }
-            first = false;
-            budget -= mesh.vertexCount;
-            mesh.lastPosed = frameCount;
-            if (mesh.posed) { continue; }
-            mesh.posed = true;
-            if (SkinnedSpace(mesh) is Matrix4x4 space)
+            if (!first && (vertices > budget || texelCursor + (uint)vertices > BasisExternalRayTracer.UploadTexels)) { continue; }
+            for (int i = start; i < start + count; i++)
             {
+                MeshRecord mesh = skinnedQueue[i].mesh;
+                if (!UploadSkinnedPose(mesh)) { continue; }
+                first = false;
+                budget -= mesh.vertexCount;
+                mesh.lastPosed = frameCount;
+                mesh.posed = true;
+                if (SkinnedSpace(mesh) is not Matrix4x4 space) { continue; }
+                mesh.posedInRig = mesh.rig != null ? RigSpace(mesh.rig).inverse * space : space;
                 Rows(space, out Vector4 r0, out Vector4 r1, out Vector4 r2);
-                instances[instance].row0 = r0;
-                instances[instance].row1 = r1;
-                instances[instance].row2 = r2;
+                BasisExternalRayInstance* target = instances + skinnedQueue[i].instance;
+                target->row0 = r0;
+                target->row1 = r1;
+                target->row2 = r2;
             }
         }
     }
 
-    private long Priority((MeshRecord mesh, uint instance, bool visible) entry)
+    private static Matrix4x4 RigSpace(Transform rig)
     {
-        long stale = entry.mesh.posed ? frameCount - entry.mesh.lastPosed : int.MaxValue;
-        return entry.visible ? stale * 8 : stale;
+        rig.GetPositionAndRotation(out Vector3 position, out Quaternion rotation);
+        return Matrix4x4.TRS(position, rotation, Vector3.one);
     }
+
+    private static readonly Comparison<(MeshRecord mesh, uint instance, bool visible, int rig)> byRig = (a, b) => a.rig.CompareTo(b.rig);
+    private static readonly Comparison<(int first, int count, int vertices, long priority)> byPriority = (a, b) => b.priority.CompareTo(a.priority);
 
     private bool UploadSkinnedPose(MeshRecord r)
     {
@@ -530,6 +591,13 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
 
     private static bool Has(Material m, int id) => m.HasProperty(id);
 
+    private bool IsUnlit(Shader shader)
+    {
+        if (shader == null) { return false; }
+        if (!unlitShaders.TryGetValue(shader, out bool unlit)) { unlit = shader.name.StartsWith("Unlit/", StringComparison.Ordinal) || shader.FindSubshaderTagValue(0, materialTypeTag).name == "Unlit"; unlitShaders[shader] = unlit; }
+        return unlit;
+    }
+
     private bool SharesBaseTransform(Shader shader)
     {
         if (shader == null) { return false; }
@@ -586,7 +654,11 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
         int baseId = m.HasTexture(idBaseMap) ? idBaseMap : idMainTex;
         int colorId = m.HasColor(idBaseColor) ? idBaseColor : idColor;
         result.baseColor = ReadColor(m, hasBlock, colorId, Color.white).linear;
-        result.baseTexture = TextureFor(ReadTexture(m, hasBlock, baseId), false);
+        Texture baseMap = ReadTexture(m, hasBlock, baseId);
+        result.baseTexture = TextureFor(baseMap, false);
+        // A colour that cannot be read takes a mid grey: as white it would send back more light than most surfaces have.
+        bool unread = baseMap != null ? baseMap.dimension != TextureDimension.Tex2D : !m.HasColor(colorId);
+        if (unread) { result.baseColor = new Vector4(result.baseColor.x * 0.5f, result.baseColor.y * 0.5f, result.baseColor.z * 0.5f, result.baseColor.w); }
         result.baseST = ReadST(m, baseId);
         bool baked = respectBaked && !avatar && lightmapped && (m.globalIlluminationFlags & MaterialGlobalIlluminationFlags.BakedEmission) != 0;
         bool on0 = !baked && (m.IsKeywordEnabled("_EMISSION") || ReadFloat(m, hasBlock, idEnableEmission, 0f) > 0.5f || ReadFloat(m, hasBlock, idUseEmission, 0f) > 0.5f);
@@ -646,6 +718,7 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
         result.alphaMode |= secondary;
         result.surface = (uint)Mathf.RoundToInt(Mathf.Clamp01(ReadFloat(m, hasBlock, idMetallic, 0f)) * 255f) | (uint)Mathf.RoundToInt(emissionBase * 255f) << 8 | alphaBits;
         if (avatar) { result.flags |= BasisExternalRayTracer.MaterialAnimated; }
+        if (!unread && IsUnlit(m.shader)) { result.flags |= BasisExternalRayTracer.MaterialUnlit; }
         if (m.doubleSidedGI || (Has(m, idCull) && ReadFloat(m, hasBlock, idCull, 2f) < 0.5f)) { result.flags |= BasisExternalRayTracer.MaterialDoubleSided; }
         return result;
     }
@@ -780,6 +853,26 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
     private readonly Dictionary<int, List<RendererRecord>> materialUsers = new Dictionary<int, List<RendererRecord>>();
     private int trackedMask = int.MinValue;
     private bool pairClones = true;
+    /// <summary>Boxes round everything of an avatar that light can hit, two corners each; the first corner's w tells whether anything in it glows. A negative count when they cannot be told.</summary>
+    private NativeArray<float4> avatarBoxes;
+    private int avatarBoxCount = -1;
+    private float avatarsLeftSince = -1f;
+    /// <summary>How far (metres) what glows on the avatars, all of it together, lights a surface by a step of the picture.</summary>
+    public float GlowReach { get; private set; }
+
+    /// <summary>Whether an avatar, or one that glows, is within reach of an eye, or cannot be told to be farther.</summary>
+    public bool AvatarWithin(Vector3 eye, float reach, bool glowing)
+    {
+        if (avatarBoxCount < 0) { return true; }
+        if (glowing && GlowReach <= 0f) { return false; }
+        float3 at = eye;
+        for (int i = 0; i < avatarBoxCount; i++)
+        {
+            float4 low = avatarBoxes[i * 2];
+            if ((!glowing || low.w > 0f) && math.distancesq(math.clamp(at, low.xyz, avatarBoxes[i * 2 + 1].xyz), at) < reach * reach) { return true; }
+        }
+        return false;
+    }
 
     private void Track(int mask)
     {
@@ -816,6 +909,7 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
         {
             if (!accept) { return; }
             record = new RendererRecord { renderer = r, transform = r.transform, gameObject = r.gameObject, avatar = r is SkinnedMeshRenderer, phase = nextPhase++, id = id };
+            if (record.avatar) { Animator animator = r.GetComponentInParent<Animator>(true); record.rig = animator != null ? animator.transform : null; }
             rendererLookup[id] = record;
             renderers.Add(record);
             layoutChanged = true;
@@ -997,7 +1091,7 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
     private struct SpatialOut { public float4 row0, row1, row2; public float3 center, extents; public int valid; }
     private struct EmitterCandidate { public float power; public uint instance, geometry, triangles; }
 
-    private const int SlotSeen = 1, SlotAvatar = 2, SlotShadowOnly = 4, SlotNoShadow = 8, SlotUnposed = 16, SlotBounds = 32, SlotRows = 64, SlotRefreshed = 128, SlotKept = SlotAvatar | SlotShadowOnly;
+    private const int SlotSeen = 1, SlotAvatar = 2, SlotShadowOnly = 4, SlotNoShadow = 8, SlotUnposed = 16, SlotBounds = 32, SlotRows = 64, SlotRefreshed = 128, SlotWorn = 256, SlotKept = SlotAvatar | SlotShadowOnly | SlotWorn;
 
     [BurstCompile]
     private struct SpatialJob : IJobParallelForTransform
@@ -1026,21 +1120,26 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
         public NativeArray<float4> Dirty;
         public NativeArray<EmitterCandidate> Emitters;
         public NativeArray<int> Counts;
+        public NativeArray<float4> Boxes;
+        public NativeArray<float> Glow;
         [NativeDisableUnsafePtrRestriction] public BasisExternalRayInstance* Instances;
         [NativeDisableUnsafePtrRestriction] public BasisExternalRayMaterial* Materials;
         public float3 Viewer;
         public int Count;
-        public bool EmittersOn;
+        public bool EmittersOn, WornEmittersOnly;
 
         public void Execute()
         {
             int dirtyCount = 0, emitterCount = 0;
+            Counts[2] = 0;
+            // The glow the tracer weighs, and what it does not get to see.
+            Glow[0] = Glow[1] = 0f;
             for (int k = 0; k < Count; k++)
             {
                 int index = List[k];
                 Slot s = Slots[index];
                 int flags = s.flags;
-                bool avatar = (flags & SlotAvatar) != 0, seen = (flags & SlotSeen) != 0, shadowOnly = (flags & SlotShadowOnly) != 0, unposed = (flags & SlotUnposed) != 0, noShadow = (flags & SlotNoShadow) != 0, refreshed = (flags & SlotRefreshed) != 0;
+                bool avatar = (flags & SlotAvatar) != 0, seen = (flags & SlotSeen) != 0, shadowOnly = (flags & SlotShadowOnly) != 0, unposed = (flags & SlotUnposed) != 0, noShadow = (flags & SlotNoShadow) != 0, refreshed = (flags & SlotRefreshed) != 0, worn = (flags & SlotWorn) != 0;
                 float4 r0, r1, r2;
                 float3 c, e;
                 if ((flags & SlotRows) != 0) { r0 = s.row0; r1 = s.row1; r2 = s.row2; }
@@ -1061,10 +1160,12 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
                     if (EmittersOn && p.power > 0.001f && !shadowOnly)
                     {
                         emissive += p.power;
-                        if (p.triangles > 0 && !unposed)
+                        float3 size = e * 2f;
+                        float area = math.max(0.01f, size.x * size.y + size.y * size.z + size.x * size.z);
+                        bool weighed = p.triangles > 0 && !unposed;
+                        if (worn) { Glow[weighed ? 0 : 1] += p.power * area; }
+                        if (weighed && (worn || !WornEmittersOnly))
                         {
-                            float3 size = e * 2f;
-                            float area = math.max(0.01f, size.x * size.y + size.y * size.z + size.x * size.z);
                             float distance = math.max(1f, math.lengthsq(c - Viewer));
                             Emitters[emitterCount++] = new EmitterCandidate { power = p.power * area / distance, instance = s.instance, geometry = (uint)m, triangles = p.triangles };
                             mat.flags |= BasisExternalRayTracer.MaterialEmitter;
@@ -1093,8 +1194,15 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
                     Dirty[dirtyCount++] = Mark(s.lastCenter, math.length(s.lastExtents) + reach, !emitting);
                 }
                 if (!seen || !avatar || moved) { s.lastCenter = c; s.lastExtents = e; }
+                if (worn && !shadowOnly) { AddBox(c, e, emissive > 0.001f); }
                 bool dynamic = avatar || s.lightmap < 0;
-                uint mask = unposed ? 0u : shadowOnly ? 0x04u : (noShadow ? 0x01u : 0xFDu) | (dynamic ? BasisExternalRayTracer.MaskDynamic : 0u);
+                uint mask = 0u;
+                if (!unposed)
+                {
+                    if (worn) { mask = shadowOnly ? BasisExternalRayTracer.MaskAvatarShadowOnly : BasisExternalRayTracer.MaskAvatar; }
+                    else if (shadowOnly) { mask = BasisExternalRayTracer.MaskShadowOnly; }
+                    else { mask = (noShadow ? BasisExternalRayTracer.MaskWorld : BasisExternalRayTracer.MaskWorldCaster) | (dynamic ? BasisExternalRayTracer.MaskDynamic : 0u); }
+                }
                 Instances[s.instance] = new BasisExternalRayInstance
                 {
                     row0 = r0, row1 = r1, row2 = r2, mesh = s.mesh, materialBase = s.materialBase, mask = mask,
@@ -1108,6 +1216,34 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
             Counts[1] = emitterCount;
         }
 
+        private const float BoxMargin = 0.5f;
+
+        // The margin is the slack a pose has that the tracer still holds, and rounding far from the world's middle. Past the last box the one that grows least takes the next in.
+        private void AddBox(float3 centre, float3 extents, bool glows)
+        {
+            if (Counts[2] < 0) { return; }
+            if (!math.all(math.isfinite(centre)) || !math.all(math.isfinite(extents))) { Counts[2] = -1; return; }
+            float3 margin = BoxMargin + 1e-5f * math.length(centre), low = centre - extents - margin, high = centre + extents + margin;
+            int count = Counts[2], at = count;
+            float least = float.PositiveInfinity;
+            for (int i = 0; i < count; i++)
+            {
+                float3 l = Boxes[i * 2].xyz, h = Boxes[i * 2 + 1].xyz;
+                if (glows != Boxes[i * 2].w > 0f && count < BasisExternalRayTracer.MaxAvatarBoxes) { continue; }
+                float grown = math.length(math.max(h, high) - math.min(l, low)) - math.length(h - l);
+                if (grown < least && (grown <= 0f || count == BasisExternalRayTracer.MaxAvatarBoxes)) { least = grown; at = i; }
+            }
+            if (at < count)
+            {
+                low = math.min(low, Boxes[at * 2].xyz);
+                high = math.max(high, Boxes[at * 2 + 1].xyz);
+                glows |= Boxes[at * 2].w > 0f;
+            }
+            else { Counts[2] = count + 1; }
+            Boxes[at * 2] = new float4(low, glows ? 1f : 0f);
+            Boxes[at * 2 + 1] = new float4(high, 0f);
+        }
+
         private static float4 Mark(float3 centre, float radius, bool soft) => new float4(centre, soft ? -radius : radius);
     }
 
@@ -1117,6 +1253,7 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
     private NativeArray<PoolEntry> pool;
     private NativeArray<SpatialOut> spatialOut;
     private NativeArray<int> frameList, buildCounts;
+    private NativeArray<float> glowOut;
     private NativeArray<float4> dirtyOut;
     private NativeArray<EmitterCandidate> emitterOut;
     private int poolCount;
@@ -1221,6 +1358,25 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
         return frameLightmaps;
     }
 
+    private MeshRecord ReadSubmeshes(RendererRecord record, PoolEntry* entries, bool lightmapped, float avatarScale)
+    {
+        MeshRecord mesh = record.mesh;
+        int last = Mathf.Max(materialScratch.Count - 1, 0);
+        bool widen = false;
+        for (int s = 0; s < mesh.submeshFlags.Length; s++)
+        {
+            Material m = materialScratch.Count > 0 ? materialScratch[Mathf.Min(s, last)] : null;
+            entries[s].material = ReadMaterialCached(record.renderer, record.hasBlock, lightmapped, Mathf.Min(s, last), m, record.avatar, record.avatar ? avatarScale : 1f, out uint submeshFlags, out entries[s].power);
+            entries[s].triangles = (uint)(mesh.submeshCounts[s] / 3);
+            uint merged = MergeSubmeshFlags(mesh.submeshFlags[s], submeshFlags);
+            if (merged == mesh.submeshFlags[s]) { continue; }
+            widen |= mesh.defined;
+            mesh.submeshFlags[s] = merged;
+        }
+        if (widen) { mesh = record.mesh = Redefine(mesh); }
+        return mesh;
+    }
+
     private bool Refresh(RendererRecord record, Slot* slot, float avatarScale)
     {
         Renderer renderer = record.renderer;
@@ -1241,19 +1397,8 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
             UnsafeUtility.MemClear((PoolEntry*)pool.GetUnsafePtr() + slot->materialOffset, submeshes * sizeof(PoolEntry));
         }
         PoolEntry* entries = (PoolEntry*)pool.GetUnsafePtr() + slot->materialOffset;
-        int misses = textureMisses, last = Mathf.Max(materialScratch.Count - 1, 0);
-        bool widen = false;
-        for (int s = 0; s < submeshes; s++)
-        {
-            Material m = s < materialScratch.Count ? materialScratch[s] : (materialScratch.Count > 0 ? materialScratch[materialScratch.Count - 1] : null);
-            entries[s].material = ReadMaterialCached(renderer, record.hasBlock, lightmapped, Mathf.Min(s, last), m, record.avatar, record.avatar ? avatarScale : 1f, out uint submeshFlags, out entries[s].power);
-            entries[s].triangles = (uint)(mesh.submeshCounts[s] / 3);
-            uint merged = MergeSubmeshFlags(mesh.submeshFlags[s], submeshFlags);
-            if (merged == mesh.submeshFlags[s]) { continue; }
-            widen |= mesh.defined;
-            mesh.submeshFlags[s] = merged;
-        }
-        if (widen) { mesh = record.mesh = Redefine(mesh); }
+        int misses = textureMisses;
+        mesh = ReadSubmeshes(record, entries, lightmapped, avatarScale);
         slot->lightmap = -1;
         slot->lightmapST = float4.zero;
         if (lightmapped && lightmapIndex < 0xFFFE)
@@ -1262,7 +1407,8 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
             slot->lightmapST = renderer.lightmapScaleOffset;
         }
         record.shadowMode = renderer.shadowCastingMode;
-        slot->flags = (slot->flags & ~SlotKept) | (record.avatar ? SlotAvatar : 0) | (record.shadowMode == ShadowCastingMode.ShadowsOnly ? SlotShadowOnly : 0);
+        slot->flags = (slot->flags & ~SlotKept) | (record.avatar ? SlotAvatar : 0) | (record.shadowMode == ShadowCastingMode.ShadowsOnly ? SlotShadowOnly : 0)
+            | ((BasisGlobalIlluminationSettings.AvatarLayers() & (1 << record.gameObject.layer)) != 0 ? SlotWorn : 0);
         if (renderer is SkinnedMeshRenderer smr) { record.rootBone = smr.rootBone; }
         else
         {
@@ -1276,21 +1422,22 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
 
     public void Fill(ulong frame, BasisGlobalIlluminationSettings settings, Vector3 viewer, ref BasisExternalRayFrame parameters)
     {
-        BasisGlobalIlluminationRaySceneSettings sceneSettings = settings.ResolvedSceneSettings();
+        BasisGlobalIlluminationRaySceneSettings sceneSettings = settings.ResolvedSceneSettings(false);
         bool spatial = CompleteSpatial();
         Track(sceneSettings.layerMask);
         if (layoutChanged) { RebuildSlots(); spatial = false; }
         if (pairClones) { PairShadowClones(); pairClones = false; }
         float now = Time.realtimeSinceStartup;
         float scanEvery = Mathf.Max(0.25f, sceneSettings.rescanInterval);
-        if (now >= nextScan || nextScan - now > scanEvery) { Housekeep(); nextScan = now + scanEvery; }
+        if (now >= nextScan || nextScan - now > scanEvery) { Housekeep(); ScanTerrains(); nextScan = now + scanEvery; }
 
         BasisExternalRayInstance* instances = BasisExternalRayTracer.Instances(frame);
         BasisExternalRayMaterial* materials = BasisExternalRayTracer.Materials(frame);
         BasisExternalRayEmitter* emitters = BasisExternalRayTracer.Emitters(frame);
-        uint instanceCount = 0, materialCount = 0;
-        int listCount = 0;
-        bool anyDead = false;
+        uint instanceCount = 0, materialCount = PrepareTrees(materials);
+        int listCount = 0, meshesLeft = 0;
+        uint sentBefore = texelCursor;
+        bool anyDead = false, avatarsLeft = false;
         skinnedQueue.Clear();
         emitterScratch.Clear();
         MirrorCount = 0;
@@ -1329,7 +1476,7 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
             mesh.lastSeen = frameCount;
             int submeshes = slot->submeshes;
             if (materialCount + submeshes > BasisExternalRayTracer.MaxMaterials) { break; }
-            if (!mesh.committed && !UploadMesh(mesh)) { record.stale = true; continue; }
+            if (!mesh.committed && !UploadMesh(mesh)) { record.stale = true; meshesLeft++; avatarsLeft |= (slot->flags & SlotWorn) != 0; continue; }
 
             bool unposed = mesh.skinned != null && !mesh.posed;
             bool noShadow = record.shadowMode == ShadowCastingMode.Off && !(record.shadowClone != null && record.shadowClone.drawn);
@@ -1344,8 +1491,8 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
             }
             if (record.avatar && mesh.skinned != null && mesh.posed && record.rootBone != null)
             {
-                record.rootBone.GetPositionAndRotation(out Vector3 rootPosition, out Quaternion rootRotation);
-                Rows(Matrix4x4.TRS(rootPosition, rootRotation, Vector3.one), out Vector4 r0, out Vector4 r1, out Vector4 r2);
+                // A pose from an earlier frame is carried along by its rig: the root bones of the rig's meshes have since moved apart.
+                Rows(mesh.rig != null ? RigSpace(mesh.rig) * mesh.posedInRig : RigSpace(record.rootBone), out Vector4 r0, out Vector4 r1, out Vector4 r2);
                 slot->row0 = r0; slot->row1 = r1; slot->row2 = r2;
                 flags |= SlotRows;
             }
@@ -1359,7 +1506,7 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
             slot->mesh = mesh.id;
             slot->instance = instanceCount;
             slot->materialBase = materialCount;
-            if (mesh.skinned != null) { skinnedQueue.Add((mesh, instanceCount, renderer.isVisible)); }
+            if (mesh.skinned != null) { mesh.rig = record.rig; skinnedQueue.Add((mesh, instanceCount, renderer.isVisible, record.rig != null ? record.rig.GetHashCode() : record.id)); }
             list[listCount++] = i;
             instanceCount++;
             materialCount += (uint)submeshes;
@@ -1367,13 +1514,18 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
             record.skip = string.Empty;
         }
 
+        instanceCount += PlaceTrees(instances + instanceCount, BasisExternalRayTracer.MaxInstances - (int)instanceCount, viewer, settings.fadeDistance + settings.maxRayLength * 4f);
+        Arrive(meshesLeft, texelCursor != sentBefore);
         Ensure(ref dirtyOut, listCount * 2 + (int)materialCount + 8);
         Ensure(ref emitterOut, (int)materialCount + 1);
-        Ensure(ref buildCounts, 2);
+        Ensure(ref buildCounts, 3);
+        Ensure(ref glowOut, 2);
+        Ensure(ref avatarBoxes, BasisExternalRayTracer.MaxAvatarBoxes * 2);
         JobHandle build = new BuildJob
         {
-            List = frameList, Spatial = spatialOut, Slots = slots, Pool = pool, Dirty = dirtyOut, Emitters = emitterOut, Counts = buildCounts,
-            Instances = instances, Materials = materials, Viewer = viewer, Count = listCount, EmittersOn = settings.emitters,
+            List = frameList, Spatial = spatialOut, Slots = slots, Pool = pool, Dirty = dirtyOut, Emitters = emitterOut, Counts = buildCounts, Boxes = avatarBoxes, Glow = glowOut,
+            Instances = instances, Materials = materials, Viewer = viewer, Count = listCount,
+            EmittersOn = settings.emitters || settings.AvatarGlowOnly, WornEmittersOnly = settings.AvatarsOnly,
         }.Schedule();
         JobHandle.ScheduleBatchedJobs();
 
@@ -1383,6 +1535,10 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
         if (anyDead) { layoutChanged = true; }
 
         int dirtyCount = buildCounts[0], candidates = buildCounts[1];
+        // An avatar still on its way to the tracer has no box yet. One that cannot be sent does not hold the others for good.
+        if (!avatarsLeft) { avatarsLeftSince = -1f; }
+        else if (avatarsLeftSince < 0f) { avatarsLeftSince = now; }
+        avatarBoxCount = avatarsLeft && now - avatarsLeftSince < LongestGather ? -1 : buildCounts[2];
         float4* marks = (float4*)dirtyOut.GetUnsafeReadOnlyPtr();
         for (int i = 0; i < dirtyCount; i++)
         {
@@ -1400,6 +1556,13 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
         for (int i = emitterCount; i < emitterScratch.Count; i++) { materials[instances[emitterScratch[i].instance].materialBase + emitterScratch[i].geometry].flags &= ~BasisExternalRayTracer.MaterialEmitter; }
         float total = 0f;
         for (int i = 0; i < emitterCount; i++) { total += emitterScratch[i].power; }
+        // A thousandth of the light is a step of the picture, and what a surface gets of a glow is a quarter of this or less.
+        float glowShare = emitterCount < emitterScratch.Count ? 1f : BasisExternalRayTracer.GlowShare;
+        GlowReach = Mathf.Sqrt((glowOut[0] * glowShare + glowOut[1]) * settings.emitterIntensity * settings.intensity / (Mathf.PI * 0.001f));
+        parameters.avatarCount = avatarBoxCount;
+        parameters.glowReach = GlowReach;
+        parameters.glowPower = glowOut[0];
+        for (int i = 0; i < avatarBoxCount * 2; i++) { for (int a = 0; a < 4; a++) { parameters.avatarBoxes[i * 4 + a] = avatarBoxes[i][a]; } }
         float running = 0f;
         for (int i = 0; i < emitterCount; i++)
         {
@@ -1486,17 +1649,18 @@ public unsafe sealed class BasisExternalRayScene : IDisposable
         return count;
     }
 
+    private static Vector4 AmbientLinear(in SphericalHarmonicsL2 probe, int c) => new Vector4(probe[c, 3] * 1.5f, probe[c, 1] * 1.5f, probe[c, 2] * 1.5f, probe[c, 0] - probe[c, 6] * 4f);
+
+    private static Vector4 AmbientQuadratic(in SphericalHarmonicsL2 probe, int c) => new Vector4(probe[c, 4], probe[c, 5], probe[c, 6] * 3f, probe[c, 7]) * 4f;
+
     private void FillAmbient(ref BasisExternalRayFrame p, BasisGlobalIlluminationSettings settings)
     {
-        RenderSettings.ambientProbe.Evaluate(ambientDirections, ambientResults);
-        Color l0 = Color.black;
-        for (int i = 0; i < 6; i++) { l0 += ambientResults[i]; }
-        l0 /= 6f;
-        Color x = (ambientResults[0] - ambientResults[1]) * 0.5f, y = (ambientResults[2] - ambientResults[3]) * 0.5f, z = (ambientResults[4] - ambientResults[5]) * 0.5f;
-        p.ambient0 = new Vector4(x.r, y.r, z.r, l0.r);
-        p.ambient1 = new Vector4(x.g, y.g, z.g, l0.g);
-        p.ambient2 = new Vector4(x.b, y.b, z.b, l0.b);
-        p.ambient3 = p.ambient4 = p.ambient5 = p.ambient6 = Vector4.zero;
+        // The probe holds what a surface facing a direction gathers. A ray that leaves the world wants the sky it gathers from: each band
+        // divided by what the gathering takes from it, 2/3 and 1/4. An open surface then comes out as bright as the probe draws it.
+        SphericalHarmonicsL2 probe = RenderSettings.ambientProbe;
+        p.ambient0 = AmbientLinear(probe, 0); p.ambient1 = AmbientLinear(probe, 1); p.ambient2 = AmbientLinear(probe, 2);
+        p.ambient3 = AmbientQuadratic(probe, 0); p.ambient4 = AmbientQuadratic(probe, 1); p.ambient5 = AmbientQuadratic(probe, 2);
+        p.ambient6 = new Vector4(probe[0, 8], probe[1, 8], probe[2, 8], 0f) * 4f;
         p.skyIntensity = settings.fallbackIntensity;
     }
 }

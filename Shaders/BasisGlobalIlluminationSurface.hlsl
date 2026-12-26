@@ -22,6 +22,7 @@ float _AlphaClip;
 float _AlphaToMask;
 float _AlphaToCoverage;
 float _Mode;
+float _SampleGI;
 float _EnableUDIMDiscardOptions;
 float _UDIMDiscardCompile;
 float _UDIMDiscardUV;
@@ -44,6 +45,7 @@ float _UDIMDiscardRow3_3;
 CBUFFER_END
 
 float4 _BasisGISurfaceTexelSize;
+float _BasisGISurfaceGuess;
 
 struct SurfaceAttributes
 {
@@ -122,7 +124,9 @@ float4 SurfaceFrag(SurfaceVaryings input) : SV_Target
     float alpha = texel.a * tint.a;
     if (clip && alpha < (_Cutoff >= 0.0 ? _Cutoff : 0.5)) { discard; }
     if (blend && alpha < 0.9) { discard; }
-    return float4(saturate(texel.rgb * tint.rgb) * (1.0 - saturate(_Metallic)), 0.0);
+    // Only the unlit shader has this property: its colour takes no light, so none may be added to it.
+    if (_SampleGI > -0.5 && _SampleGI < 0.5) { return 0.0; }
+    return float4(saturate(texel.rgb * tint.rgb) * (1.0 - saturate(_Metallic)), _BasisGISurfaceGuess);
 }
 
 #endif

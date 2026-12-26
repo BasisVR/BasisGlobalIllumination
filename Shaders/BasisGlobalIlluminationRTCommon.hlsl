@@ -16,6 +16,8 @@
 /// Distinct from the flag above: the flag lives on the instance record and says what a hit WAS, the mask
 /// bit lives on the instance itself and decides what a ray may hit at all.
 #define BASISGI_RT_CATEGORY_AVATAR_PROXY 4u
+#define BASISGI_RT_CATEGORY_WORLD 2u
+#define BASISGI_RT_CATEGORY_ALL 7u
 
 struct BasisGIRtInstance
 {

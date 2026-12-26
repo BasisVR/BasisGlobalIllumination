@@ -115,7 +115,9 @@ namespace Basis.Tests.GlobalIllumination
             Assert.AreEqual("BasisGISurfaceDepth", material.GetPassName(BasisGlobalIlluminationPass.PassSurfaceDepth));
             Assert.AreEqual("BasisGICompositeUnknownSurface", material.GetPassName(BasisGlobalIlluminationPass.PassCompositeUnknownSurface));
             Assert.AreEqual("BasisGIUpscale", material.GetPassName(BasisGlobalIlluminationPass.PassUpscale));
-            Assert.AreEqual(BasisGlobalIlluminationPass.PassUpscale + 1, material.passCount);
+            Assert.AreEqual("BasisGIDrawnLight", material.GetPassName(BasisGlobalIlluminationPass.PassDrawnLight));
+            Assert.AreEqual("BasisGICompositeOnce", material.GetPassName(BasisGlobalIlluminationPass.PassCompositeOnce));
+            Assert.AreEqual(BasisGlobalIlluminationPass.PassCompositeOnce + 1, material.passCount);
         }
     }
 }

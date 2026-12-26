@@ -80,7 +80,7 @@ namespace Basis.Tests.GlobalIllumination
 
             // Closest-hit only. An any-hit is allowed outside the helper now, but only masked away from
             // proxies - AnyHitRaysNeverSeeAvatarProxies is what holds that half up.
-            MatchCollection traces = Regex.Matches(source, @"UnifiedRT::TraceRayClosestHit\s*\(");
+            MatchCollection traces = Regex.Matches(source, @"(?:UnifiedRT::TraceRay|BasisTrace)ClosestHit\s*\(");
             Assert.Greater(traces.Count, 0,
                 "no closest-hit traces found at all, so this test is reading the wrong file or the wrong syntax");
 
@@ -104,7 +104,7 @@ namespace Basis.Tests.GlobalIllumination
             // crawl. Safe only while the mask keeps capsules out of it.
             string source = ReadKernelWithoutComments();
 
-            MatchCollection anyHits = Regex.Matches(source, @"UnifiedRT::TraceRayAnyHit\s*\(\s*[^;]*?;");
+            MatchCollection anyHits = Regex.Matches(source, @"(?:UnifiedRT::TraceRay|BasisTrace)AnyHit\s*\(\s*[^;]*?;");
             foreach (Match anyHit in anyHits)
             {
                 Assert.IsTrue(anyHit.Value.Contains("solidMask"),

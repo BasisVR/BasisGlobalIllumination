@@ -1,3 +1,4 @@
+use crate::glow::*;
 use crate::gpu::*;
 use crate::lightgrid::*;
 use crate::scene::*;
@@ -67,7 +68,8 @@ pub const CTX_FILTER_UAV: u32 = 9;
 pub fn context_base(context: usize) -> u32 { 64 + context as u32 * 32 }
 
 const fn align(x: u64, to: u64) -> u64 { x.div_ceil(to) * to }
-const CONSTANTS_BYTES: u64 = 1024;
+const CONSTANTS_BYTES: u64 = 2048;
+const _: () = assert!((std::mem::size_of::<FrameParams>() + std::mem::size_of::<Extra>()) as u64 <= CONSTANTS_BYTES);
 const INSTANCES_OFFSET: u64 = align(CONSTANTS_BYTES, 96);
 const MATERIALS_OFFSET: u64 = align(INSTANCES_OFFSET + (MAX_INSTANCES * 96) as u64, 96);
 const LIGHTS_OFFSET: u64 = align(MATERIALS_OFFSET + (MAX_MATERIALS * 96) as u64, 64);
@@ -142,6 +144,8 @@ pub struct Renderer {
     pub readback: ID3D12Resource,
     pub frequency: u64,
     pub timings: [u32; 8],
+    pub glow: Glow,
+    pub glow_readback: ID3D12Resource,
     pub allocators: Vec<ID3D12CommandAllocator>,
     pub list: ID3D12GraphicsCommandList4,
     pub ring: UploadRing,
@@ -233,6 +237,7 @@ impl Renderer {
                 downsample: compute_pso(gpu, &root, DOWNSAMPLE)?, temporal: compute_pso(gpu, &root, TEMPORAL)?, wavelet: compute_pso(gpu, &root, WAVELET)?, resolve: compute_pso(gpu, &root, RESOLVE)?, maintain: compute_pso(gpu, &root, MAINTAIN)?, resolve_signature, cache_args, probe_resolve: compute_pso(gpu, &root, PROBE_RESOLVE)?, submesh_bounds: compute_pso(gpu, &root, SUBMESH_BOUNDS)?, submesh_bounds_clear: compute_pso(gpu, &root, SUBMESH_BOUNDS_CLEAR)?, omm_bake: compute_pso(gpu, &root, OMM_BAKE)?, omm, omm_flags: if std::env::var_os("BASIS_RT_OMM_2STATE").is_some() { 0x10 } else { 0 }, emitter_weights: compute_pso(gpu, &root, EMITTER_WEIGHTS)?, emitter_prefix: compute_pso(gpu, &root, EMITTER_PREFIX)?, emitter_cuts: compute_pso(gpu, &root, EMITTER_CUTS)?, cache, blue_noise, queries, readback, frequency, timings: [0; 8],
                 trace,
                 root, allocators, list, ring, slot_fences: [0; RING], contexts: (0..MAX_CONTEXTS).map(|_| None).collect(), eligible: Vec::new(),
+                glow: Default::default(), glow_readback: gpu.buffer(GLOW_BYTES * RING as u64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?,
                 grid: LightGrid::new(), bounds_readback: gpu.buffer(SUBMESH_CAPACITY * 32, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?, bounds_pending: None, bounds_dirty: None, prepared: 0, opaque: Default::default(), alpha_readback: gpu.buffer(crate::opaque::ALPHA_MIN_BYTES, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?,
                 grid_gpu: (0..GRID_BUFFERS).map(|_| gpu.buffer(GRID_BYTES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON)).collect::<Result<Vec<_>>>()?,
                 grid_read: [0; GRID_BUFFERS], copy_queue, copy_fence, copy_value: 0, copy_allocators, copy_list, cross_upload: None,
@@ -310,6 +315,16 @@ impl Renderer {
                 self.bounds_pending = None;
             }
         }
+        if self.glow.asked(slot) {
+            let (first, mut raw) = (slot * GLOW_BYTES as usize, std::ptr::null_mut());
+            unsafe {
+                if self.glow_readback.Map(0, Some(&D3D12_RANGE { Begin: first, End: first + GLOW_BYTES as usize }), Some(&mut raw)).is_ok() {
+                    self.glow.absorb(slot, (raw as *const u8).add(first));
+                    self.glow_readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+                }
+            }
+        }
+        self.glow.measure(unsafe { &*slot_ptr }, |mesh| scene.meshes.get(&mesh).map(|m| m.submesh_offset as usize), |at| self.grid.bound(at));
         let out = unsafe { self.ring.mapped.add((self.slot_base(slot) + GRID_OFFSET) as usize) };
         self.grid.begin(slot_ptr, out, |mesh| scene.meshes.get(&mesh).map(|m| m.submesh_offset as usize));
         self.prepared = frame;
@@ -445,8 +460,10 @@ impl Renderer {
                 if !m.committed || at >= scene.submesh_cpu.len() || material >= (params.material_count as usize).min(MAX_MATERIALS) || triangles != e.triangle_count || triangles < CDF_MIN_TRIANGLES || triangles > CDF_MAX_TRIANGLES || triangles > budget { continue; }
                 let known = scene.cdf_ranges.get(&at).copied();
                 if known.is_some_and(|(_, _, built)| frame < built + CDF_REFRESH + (at as u64 & 63)) { continue; }
-                let offset = match known { Some((offset, _, _)) => offset, None => match scene.cdf_alloc.alloc(triangles as u64 * 2 + 2, 1) { Some(o) => o, None => continue } };
-                scene.cdf_ranges.insert(at, (offset, triangles * 2 + 2, frame));
+                let offset = match known { Some((offset, _, _)) => offset, None => match scene.cdf_alloc.alloc(triangles as u64 * 2 + 3, 1) { Some(o) => o, None => continue } };
+                scene.cdf_ranges.insert(at, (offset, triangles * 2 + 3, frame));
+                if known.is_none() { self.glow.forget(at); }
+                if inst.mask & MASK_AVATAR != 0 { self.glow.ask(slot, at, offset + triangles as u64 * 2 + 2, &src.materials[material], |id| scene.textures.get(&id).is_some_and(|t| t.readable)); }
                 if scene.submesh_cpu[at].cdf != offset as u32 + 1 { scene.submesh_cpu[at].cdf = offset as u32 + 1; scene.tables_dirty = true; }
                 cdf_jobs.push([offset as u32, m.vertex_offset as u32, (m.index_offset + s.index_start as u64) as u32, triangles, material as u32, 0, 0, 0]);
                 cdf_longest = cdf_longest.max(triangles);
@@ -517,6 +534,11 @@ impl Renderer {
                 list.SetPipelineState(&self.emitter_cuts);
                 list.Dispatch((cdf_longest + 2).div_ceil(64), cdf_jobs.len() as u32, 1);
                 list.ResourceBarrier(&[uav_barrier(Some(&scene.cdf))]);
+            }
+            if self.glow.asked(slot) {
+                list.ResourceBarrier(&[transition(&scene.cdf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                for (i, offset) in self.glow.offsets(slot).enumerate() { list.CopyBufferRegion(&self.glow_readback, slot as u64 * GLOW_BYTES + i as u64 * 4, &scene.cdf, offset * 4, 4); }
+                list.ResourceBarrier(&[transition(&scene.cdf, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
             }
             if !omm_jobs.is_empty() {
                 let at = CDF_LIST_OFFSET + cdf_jobs.len() as u64 * 32;
@@ -612,7 +634,7 @@ impl Renderer {
             stamp(&list, 5);
             let iterations = if params.flags & FLAG_DENOISE != 0 { 4 } else { 0 };
             let history_target = cb + CTX_HISTORY_UAV + history_write;
-            let mut source = if iterations > 0 { cb + CTX_FILTER_UAV + 1 } else { history_target };
+            let mut source = history_target;
             list.SetPipelineState(&self.temporal);
             list.SetComputeRoot32BitConstants(1, 8, [source, 0, 0, 0, 0, 0, 0, 0].as_ptr() as _, 0);
             list.Dispatch(full.div_ceil(8), height.div_ceil(8), 1);
@@ -620,7 +642,7 @@ impl Renderer {
             stamp(&list, 6);
             list.SetPipelineState(&self.wavelet);
             for i in 0..iterations {
-                let target = if i == 0 { history_target } else { cb + CTX_FILTER_UAV + (i & 1 ^ 1) };
+                let target = cb + CTX_FILTER_UAV + (i & 1 ^ 1);
                 let constants = [source, target, 1u32 << i, i, 0, 0, 0, 0];
                 list.SetComputeRoot32BitConstants(1, 8, constants.as_ptr() as _, 0);
                 list.Dispatch(full.div_ceil(8), height.div_ceil(8), 1);

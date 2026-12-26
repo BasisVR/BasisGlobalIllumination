@@ -6,6 +6,7 @@ mod dx;
 mod ffi;
 #[cfg(windows)]
 mod gpu;
+mod glow;
 mod lightgrid;
 mod opaque;
 pub mod os;
@@ -36,6 +37,7 @@ pub trait Backend {
     fn record(&mut self, slot: *mut Slot) -> Fallible<()>;
     fn timings(&self) -> [u32; 8];
     fn grid_us(&self) -> (u32, u32);
+    fn glow_share(&self) -> f32;
     fn prepare(&mut self, slot: *mut Slot) -> Fallible<()>;
     fn counts(&self) -> (u32, u32);
     fn idle(&mut self) {}
@@ -192,6 +194,7 @@ fn serve(link: &mut os::Link, backend: &mut dyn Backend) -> Fallible<()> {
         let (grid_build, grid_wait) = backend.grid_us();
         header.reserved[8] = grid_build;
         header.reserved[9] = grid_wait;
+        header.reserved[RESERVED_GLOW] = (1.0 + backend.glow_share()).to_bits();
         header.frame_consumed.store(frame, Ordering::Release);
         header.frame_submitted.store(frame, Ordering::Release);
         let (meshes, textures) = backend.counts();

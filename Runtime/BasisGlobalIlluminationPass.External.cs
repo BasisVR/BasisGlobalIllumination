@@ -13,6 +13,7 @@ public partial class BasisGlobalIlluminationPass
     private ulong externalFrame;
     private BasisExternalRayTracer.Context externalContext;
     private float externalEmissionScale = -1f;
+    private uint externalSources = uint.MaxValue;
     private uint externalParity, externalFetchParity;
     private ulong externalFetchFrame;
     private bool externalBehind;
@@ -54,6 +55,7 @@ public partial class BasisGlobalIlluminationPass
         public int width, height, views, sourceWidth, sourceHeight;
         public TextureHandle depth, normals, surface, color, traced, lightmapMask, motion;
         public bool hasLightmapMask, hasMotion;
+        public float drawnShare;
         public UnityEngine.Experimental.Rendering.XRPass xr;
         public Vector4 jitter, displayJitter;
         public Matrix4x4[] inverse;
@@ -67,6 +69,8 @@ public partial class BasisGlobalIlluminationPass
         public bool mirrorView;
     }
 
+    private static readonly int idExDrawnLight = Shader.PropertyToID("_DrawnLight");
+    private float externalDrawnShare;
     private static readonly int idExMirrorToLocal = Shader.PropertyToID("_MirrorToLocal"), idExMirrorBounds = Shader.PropertyToID("_MirrorBounds");
 
     private BasisExternalRayScene.Job[] externalJobs = new BasisExternalRayScene.Job[64];
@@ -121,17 +125,23 @@ public partial class BasisGlobalIlluminationPass
         parameters.aoRadius = settings.obscuranceRadius;
         parameters.aoIntensity = settings.obscuranceIntensity;
         parameters.emissionScale = settings.emitterIntensity;
+        externalDrawnShare = settings.AvatarsOnly ? 0f : Mathf.Clamp01(settings.fallbackIntensity);
+        bool glow = settings.AvatarGlowOnly;
+        uint sources = glow ? BasisExternalRayTracer.FlagAvatarsOnly | BasisExternalRayTracer.FlagAvatarGlow : settings.AvatarsOnly ? BasisExternalRayTracer.FlagAvatarsOnly : (uint)settings.TraceCategories << 16;
+        if (context.Sources != sources) { context.Reset = true; context.Sources = sources; }
         parameters.time = Time.time;
         parameters.fireflyClamp = settings.fireflyClamp * 4f;
         parameters.temporalResponse = Mathf.Clamp(settings.temporalResponse * 0.35f, 0.02f, 1f);
         parameters.lightIntensity = settings.rayTracedLightIntensity;
         parameters.normalBias = Mathf.Max(0.002f, settings.rayTracedNormalBias * 0.5f);
-        parameters.flags = BasisExternalRayTracer.FlagScreenReuse | BasisExternalRayTracer.FlagDenoise | BasisExternalRayTracer.ConsumeResetFlag(context);
+        parameters.flags = BasisExternalRayTracer.FlagScreenReuse | BasisExternalRayTracer.FlagDenoise | BasisExternalRayTracer.ConsumeResetFlag(context) | (sources & (BasisExternalRayTracer.FlagAvatarsOnly | BasisExternalRayTracer.FlagAvatarGlow));
+        // The light the shared cache holds came from the old sources.
+        if (externalSources != sources) { if (externalSources != uint.MaxValue) { parameters.flags |= BasisExternalRayTracer.FlagCacheReset; } externalSources = sources; }
         if (externalEmissionScale != parameters.emissionScale) { if (externalEmissionScale >= 0f) { parameters.flags |= BasisExternalRayTracer.FlagCacheReset; } externalEmissionScale = parameters.emissionScale; }
         if (settings.rayTracedShadows) { parameters.flags |= BasisExternalRayTracer.FlagShadows; }
         if (sameFrame) { parameters.flags |= BasisExternalRayTracer.FlagSameFrame; }
-        if (settings.externalProbes) { parameters.flags |= BasisExternalRayTracer.FlagProbes; }
-        if (BasisExternalRayTracer.RestirGI) { parameters.flags |= BasisExternalRayTracer.FlagRestirGI; }
+        if (settings.externalProbes && !glow) { parameters.flags |= BasisExternalRayTracer.FlagProbes; }
+        if (BasisExternalRayTracer.RestirGI && !glow) { parameters.flags |= BasisExternalRayTracer.FlagRestirGI; }
         if (settings.IsExternalBaked()) { parameters.flags |= BasisExternalRayTracer.FlagBakedHybrid; }
         // Unity's motion vectors cover one frame. When the tracer's previous frame is older than that (frames
         // were skipped), its history and reservoir reuse follow previousViewProjection instead, which is only
@@ -281,6 +291,7 @@ public partial class BasisGlobalIlluminationPass
             if (data.hasSurface) { builder.UseTexture(surface); }
             data.lightmapMask = lightmapMask;
             data.hasLightmapMask = lightmapMask.IsValid();
+            data.drawnShare = externalDrawnShare;
             if (data.hasLightmapMask) { builder.UseTexture(lightmapMask); }
             data.motion = motion;
             data.hasMotion = motion.IsValid();
@@ -355,6 +366,7 @@ public partial class BasisGlobalIlluminationPass
             cmd.SetComputeTextureParam(cs, d.kernelGBuffer, idExLightmapMask, d.hasLightmapMask ? d.lightmapMask : d.color);
             cmd.SetComputeTextureParam(cs, d.kernelGBuffer, idExMotion, d.hasMotion ? d.motion : d.color);
             cmd.SetComputeIntParams(cs, idExLayout1, d.hasLightmapMask ? 1 : 0, d.hasMotion ? 1 : 0, d.mirrorCount, d.mirrorView && MirrorFootprint ? 1 : 0);
+            cmd.SetComputeFloatParam(cs, idExDrawnLight, d.drawnShare);
             cmd.SetComputeMatrixArrayParam(cs, idExMirrorToLocal, d.mirrors);
             cmd.SetComputeVectorArrayParam(cs, idExMirrorBounds, d.mirrorBounds);
             cmd.SetComputeTextureParam(cs, d.kernelGBuffer, idExGBuffer, gbuffer);

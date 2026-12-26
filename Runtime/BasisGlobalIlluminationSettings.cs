@@ -232,6 +232,8 @@ public sealed partial class BasisGlobalIlluminationSettings
     public bool alternateEyes = false;
     public BasisGlobalIlluminationRaySkinnedMode rayTracedSkinnedMeshes = BasisGlobalIlluminationRaySkinnedMode.Proxy;
     public LayerMask rayTracedLayerMask = ~0;
+    /// <summary>With the avatar layers alone: count only what glows on them, not the light that bounces off them.</summary>
+    public bool avatarGlowOnly = false;
     public bool rayTracedShadowCastersOnly = false;
     public float rayTracedRescanInterval = 2f;
     public float rayTracedNormalBias = 0.02f;
@@ -375,7 +377,7 @@ public sealed partial class BasisGlobalIlluminationSettings
         worldReflections = other.worldReflections;
         alternateEyes = other.alternateEyes;
         rayTracedTextureAlbedo = other.rayTracedTextureAlbedo; rayTracedSkinnedMeshes = other.rayTracedSkinnedMeshes;
-        rayTracedLayerMask = other.rayTracedLayerMask;
+        rayTracedLayerMask = other.rayTracedLayerMask; avatarGlowOnly = other.avatarGlowOnly;
         rayTracedShadowCastersOnly = other.rayTracedShadowCastersOnly;
         rayTracedRescanInterval = other.rayTracedRescanInterval; rayTracedNormalBias = other.rayTracedNormalBias;
         rayDistanceBias = other.rayDistanceBias; rayBounceThreshold = other.rayBounceThreshold;
@@ -593,6 +595,33 @@ public sealed partial class BasisGlobalIlluminationSettings
         return layers == ~0 ? DefaultRayTracedLayers() : layers;
     }
 
+    /// <summary>Whether the traced light comes from the avatars alone. It is added to the light the scene is drawn with.</summary>
+    public bool AvatarsOnly
+    {
+        get
+        {
+            int layers = ResolvedTraceLayers().value;
+            return (layers & AvatarLayers()) != 0 && (layers & WorldLayers().value) == 0;
+        }
+    }
+
+    public bool AvatarGlowOnly => avatarGlowOnly && AvatarsOnly;
+
+    /// <summary>What the light comes from, as the tracers count it: everything asked for, avatars, or only what glows on them.</summary>
+    public int LightSources => !AvatarsOnly ? 0 : avatarGlowOnly ? 2 : 1;
+
+    /// <summary>
+    /// The layers the structure has to hold. The world stands in the way of the avatars' light even when it gives none,
+    /// and a traced reflection shows the avatars whatever the bounce comes from.
+    /// </summary>
+    public LayerMask ResolvedSceneLayers(bool reflections)
+    {
+        int layers = ResolvedTraceLayers().value;
+        if (AvatarsOnly) { layers |= WorldLayers().value; }
+        else if (reflections && SpecularActive() && IsSpecularRayTraced() && layers == WorldLayers().value) { layers |= AvatarLayers(); }
+        return layers;
+    }
+
     /// <summary>
     /// Which halves of the room this effect wants to trace, as instance mask bits.
     ///
@@ -655,16 +684,16 @@ public sealed partial class BasisGlobalIlluminationSettings
         }
     }
 
-    public BasisGlobalIlluminationRaySceneSettings ResolvedSceneSettings()
+    public BasisGlobalIlluminationRaySceneSettings ResolvedSceneSettings(bool reflections = true)
     {
         return new BasisGlobalIlluminationRaySceneSettings
         {
-            layerMask = ResolvedTraceLayers(),
+            layerMask = ResolvedSceneLayers(reflections),
             shadowCastersOnly = rayTracedShadowCastersOnly,
             rescanInterval = rayTracedRescanInterval,
             skinnedMode = rayTracedSkinnedMeshes,
             textureAlbedo = rayTracedTextureAlbedo,
-            emissiveSurfaces = rayTracedEmissiveSurfaces,
+            emissiveSurfaces = rayTracedEmissiveSurfaces || AvatarGlowOnly,
             respectBakedEmission = respectBakedEmission,
             emissionScale = emissionScale,
             avatarEmissionScale = avatarEmissionScale
@@ -675,7 +704,7 @@ public sealed partial class BasisGlobalIlluminationSettings
     {
         return new BasisGlobalIlluminationRayLightSettings
         {
-            layerMask = ResolvedTraceLayers(),
+            layerMask = ResolvedSceneLayers(false),
             limit = ResolvedRayTracedLightLimit(),
             shadowRays = rayTracedShadows,
             emitters = emitters,

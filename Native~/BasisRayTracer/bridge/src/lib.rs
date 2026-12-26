@@ -1032,6 +1032,7 @@ pub extern "C" fn BasisRT_Stat(index: i32) -> u32 {
         4 => b.fetch_failures as u32,
         9 => b.resize_skips as u32,
         18 => h.reserved[RESERVED_UPLOAD_LOST],
+        21 => h.reserved[RESERVED_GLOW],
         19 => b.blocked_waits as u32,
         20 => b.unfinished_skips as u32,
         5 => h.generation.load(Ordering::Relaxed),
