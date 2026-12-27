@@ -114,6 +114,7 @@ public static class BasisGlobalIlluminationSurfaceTags
         }
         materialScratch.Clear();
         capable &= any;
+        if (emissive && BasisStandInAvatar.Is(renderer)) { emissive = false; }
         uint current = renderer.renderingLayerMask;
         uint wanted = current;
         if (overrideMask != 0u) { wanted = capable ? wanted & ~overrideMask : wanted | overrideMask; }

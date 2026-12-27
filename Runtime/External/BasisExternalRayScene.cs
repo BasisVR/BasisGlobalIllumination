@@ -1362,11 +1362,17 @@ public unsafe sealed partial class BasisExternalRayScene : IDisposable
     {
         MeshRecord mesh = record.mesh;
         int last = Mathf.Max(materialScratch.Count - 1, 0);
-        bool widen = false;
+        bool widen = false, standIn = BasisStandInAvatar.Is(record.renderer);
         for (int s = 0; s < mesh.submeshFlags.Length; s++)
         {
             Material m = materialScratch.Count > 0 ? materialScratch[Mathf.Min(s, last)] : null;
             entries[s].material = ReadMaterialCached(record.renderer, record.hasBlock, lightmapped, Mathf.Min(s, last), m, record.avatar, record.avatar ? avatarScale : 1f, out uint submeshFlags, out entries[s].power);
+            if (standIn)
+            {
+                entries[s].material.emission.x = entries[s].material.emission.y = entries[s].material.emission.z = 0f;
+                entries[s].material.emission2 = 0;
+                entries[s].power = 0f;
+            }
             entries[s].triangles = (uint)(mesh.submeshCounts[s] / 3);
             uint merged = MergeSubmeshFlags(mesh.submeshFlags[s], submeshFlags);
             if (merged == mesh.submeshFlags[s]) { continue; }
