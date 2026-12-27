@@ -887,7 +887,7 @@ public sealed partial class BasisGlobalIlluminationRayScene : IDisposable
         {
             if (ids[index] < 0) { continue; }
             Vector4 emission = instances[ids[index]].emission;
-            if (Mathf.Max(emission.x, Mathf.Max(emission.y, emission.z)) > 0.001f) { return true; }
+            if (emission.w == 0f && Mathf.Max(emission.x, Mathf.Max(emission.y, emission.z)) > 0.001f) { return true; }
         }
         return false;
     }
@@ -898,7 +898,7 @@ public sealed partial class BasisGlobalIlluminationRayScene : IDisposable
 
         materialScratch.Clear();
         entry.renderer.GetSharedMaterials(materialScratch);
-        bool avatarEntry = (BasisGlobalIlluminationSettings.AvatarLayers() & (1 << entry.renderer.gameObject.layer)) != 0;
+        bool avatarEntry = (BasisGlobalIlluminationSettings.AvatarLayers() & (1 << entry.renderer.gameObject.layer)) != 0, standIn = BasisStandInAvatar.Is(entry.renderer);
         // Shared across every sub-mesh of this entry, so the renderer's block state is answered once for
         // the whole walk rather than once per sub-mesh. See RendererBlocks.
         RendererBlocks blocks = RendererBlocks.For(entry.renderer);
@@ -920,7 +920,7 @@ public sealed partial class BasisGlobalIlluminationRayScene : IDisposable
             }
             Vector4 packedAlbedo = new Vector4(albedo.r, albedo.g, albedo.b, 1f);
             float emissionScale = avatarEntry ? settings.avatarEmissionScale : settings.emissionScale;
-            Vector4 packedEmission = new Vector4(emission.r * emissionScale, emission.g * emissionScale, emission.b * emissionScale, 0f);
+            Vector4 packedEmission = new Vector4(emission.r * emissionScale, emission.g * emissionScale, emission.b * emissionScale, standIn ? 1f : 0f);
             if (instances[instanceId].albedo == packedAlbedo && instances[instanceId].emission == packedEmission) { continue; }
 
             instances[instanceId].albedo = packedAlbedo;
@@ -1317,7 +1317,7 @@ public sealed partial class BasisGlobalIlluminationRayScene : IDisposable
 
         float scale = settings.avatarEmissionScale;
         Vector4 packedAlbedo = new Vector4(albedo.r, albedo.g, albedo.b, 1f);
-        Vector4 packedEmission = new Vector4(emission.r * scale, emission.g * scale, emission.b * scale, 0f);
+        Vector4 packedEmission = new Vector4(emission.r * scale, emission.g * scale, emission.b * scale, BasisStandInAvatar.Is(renderer) ? 1f : 0f);
 
         for (int index = 0; index < entry.instanceIds.Length; index++)
         {

@@ -464,7 +464,7 @@ float4 BasisGIRtTraceSpecular(UnifiedRT::DispatchInfo dispatchInfo, UnifiedRT::R
         float3 hitPosition = origin + direction * hit.hitDistance;
         float3 hitNormal = BasisGIRtHitNormal(instance, hit, direction);
 
-        float3 contribution = instance.emission.rgb * BASISGI_RT_EMISSION;
+        float3 contribution = instance.emission.rgb * (bounce == 0 ? 1.0 : 1.0 - instance.emission.w) * BASISGI_RT_EMISSION;
         contribution += instance.albedo.rgb * BasisGIRtDirectLighting(dispatchInfo, accelStruct, hitPosition, hitNormal, seed);
         if (bounce > 0) { contribution = BasisGIRtClampFirefly(contribution, BASISGI_RT_FIREFLY_CLAMP); }
         radiance += throughput * contribution;
@@ -703,7 +703,7 @@ void RayGenExecute(UnifiedRT::DispatchInfo dispatchInfo)
             float3 hitPosition = origin + direction * hit.hitDistance;
             float3 hitNormal = BasisGIRtHitNormal(instance, hit, direction);
 
-            float3 contribution = instance.emission.rgb * BASISGI_RT_EMISSION;
+            float3 contribution = instance.emission.rgb * (1.0 - instance.emission.w) * BASISGI_RT_EMISSION;
             if (_BasisGIRtSources == 2)
             {
                 radiance += contribution;
