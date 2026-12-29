@@ -96,7 +96,7 @@ float4 SurfaceFrag(SurfaceVaryings input) : SV_Target
     UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
     float2 screenUv = input.positionCS.xy * _BasisGISurfaceTexelSize.xy;
     float sceneEye = BasisGISampleEyeDepth(screenUv);
-    float fragmentEye = BasisGILinearEyeDepth(input.positionCS.z);
+    float fragmentEye = BasisGILinearEyeDepth(input.positionCS.z, screenUv);
     float mismatch = abs(fragmentEye - sceneEye) / (sceneEye * 0.002 + 0.003 + fwidth(fragmentEye));
     if (mismatch > 1.0) { discard; }
     if (SurfaceTileDiscarded(input.tile)) { discard; }

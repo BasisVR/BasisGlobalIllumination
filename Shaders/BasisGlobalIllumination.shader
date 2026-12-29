@@ -203,9 +203,10 @@ Shader "Hidden/Basis/GlobalIllumination"
                         UNITY_LOOP
                         for (int x = 0; x < span; x++)
                         {
-                            float raw = LOAD_TEXTURE2D_X(_CameraDepthTexture, min(base + int2(x, y), limit)).r;
+                            int2 texel = min(base + int2(x, y), limit);
+                            float raw = LOAD_TEXTURE2D_X(_CameraDepthTexture, texel).r;
                             if (BasisGIIsSky(raw)) { bordersSky = true; continue; }
-                            float eye = BasisGILinearEyeDepth(raw);
+                            float eye = BasisGILinearEyeDepth(raw, (float2(texel) + 0.5) / BASISGI_COARSE_SOURCE_SIZE);
                             nearest = min(nearest, eye);
                             furthest = max(furthest, eye);
                         }
@@ -222,7 +223,7 @@ Shader "Hidden/Basis/GlobalIllumination"
                 float raw = LOAD_TEXTURE2D_X(_CameraDepthTexture, coord).r;
                 if (BasisGIIsSky(raw)) { return float2(BASISGI_SKY_DEPTH, 0.0); }
 
-                float eye = BasisGILinearEyeDepth(raw);
+                float eye = BasisGILinearEyeDepth(raw, (float2(coord) + 0.5) / BASISGI_COARSE_SOURCE_SIZE);
                 return float2(eye, eye);
             }
             ENDHLSL

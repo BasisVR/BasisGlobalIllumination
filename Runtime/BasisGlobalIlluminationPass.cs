@@ -387,6 +387,7 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
             return;
         }
         if (!resourceData.cameraColor.IsValid() || !resourceData.cameraDepthTexture.IsValid()) { return; }
+        BindMirrorDepth(cameraData);
         if (settings.AvatarsOnly && settings.IsExternal() && BasisExternalRayTracer.NoAvatarLights(cameraData.camera, cameraData.camera.transform.position, settings))
         {
             ReleaseWorldIfAllocated();
@@ -469,7 +470,7 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
             ReleaseWorldIfAllocated();
             return;
         }
-        float obscuranceIntensity = BasisGlobalIlluminationFeature.ExternalAmbientOcclusionActive?.Invoke(camera) == true
+        float obscuranceIntensity = BasisGlobalIlluminationFeature.ExternalAmbientOcclusionActive?.Invoke(camera) == true || !BasisGlobalIlluminationFeature.AllowsAmbientOcclusion(camera)
             ? 0f
             : settings.obscuranceIntensity;
 
@@ -768,7 +769,7 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
     /// </summary>
     private bool PrepareRayTracing(BasisGlobalIlluminationSettings settings, Camera camera,Vector3 Position, int frame)
     {
-        if (camera == null) { return false; }
+        if (camera == null || !BasisGlobalIlluminationFeature.AllowsRayTracing(camera)) { return false; }
         if (!RayTracingAvailable || rayStagesMaterial == null)
         {
             ReportRayTracingFallback(DescribeRayTracingGap());
@@ -1460,6 +1461,30 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
     {
         Matrix4x4 projection = GL.GetGPUProjectionMatrix(cameraData.GetProjectionMatrix(eye), true);
         return projection * cameraData.GetViewMatrix(eye);
+    }
+
+    private static readonly int idMirrorDepth = Shader.PropertyToID("_BasisGIMirrorDepth");
+    [NoAutoStaticsCleanup] private static readonly Vector4[] mirrorDepth = new Vector4[2];
+
+    /// <summary>
+    /// One over the view depth is linear in clip space whatever near plane a projection has, and this is its row.
+    /// </summary>
+    public static Vector4 MirrorDepthOf(Matrix4x4 projection) => GL.GetGPUProjectionMatrix(projection, true).inverse.GetRow(3);
+
+    /// <summary>
+    /// Tells the shaders how to read this camera's depth buffer, for both eyes. Called for every camera, because
+    /// what a mirror left behind must not reach the next one. Global straight away for the reason the sky cube
+    /// is: each camera is submitted before the next one is recorded.
+    /// </summary>
+    public static void BindMirrorDepth(UniversalCameraData cameraData)
+    {
+        bool mirror = BasisGlobalIlluminationFeature.IsMirrorReflection(cameraData.camera);
+        int lastView = ViewCountOf(cameraData) - 1;
+        for (int eye = 0; eye < 2; eye++)
+        {
+            mirrorDepth[eye] = mirror ? MirrorDepthOf(cameraData.GetProjectionMatrix(Mathf.Min(eye, lastView))) : Vector4.zero;
+        }
+        Shader.SetGlobalVectorArray(idMirrorDepth, mirrorDepth);
     }
 
     public static void StoreViewProjection(UniversalCameraData cameraData, Matrix4x4[] target)

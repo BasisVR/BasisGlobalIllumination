@@ -27,6 +27,7 @@ Shader "Hidden/Basis/GlobalIlluminationRT"
             float4 _BasisGIRtReference;
             float4 _BasisGIRtFullSize;
             int _BasisGIRtScale;
+            float4 _BasisGIMirrorDepth[2];
 
             struct FragOutput
             {
@@ -55,6 +56,24 @@ Shader "Hidden/Basis/GlobalIlluminationRT"
                 #endif
             }
 
+            // A mirror's near plane is tilted, which _ZBufferParams does not describe. See BasisGILinearEyeDepth.
+            float LinearDepth(int2 coord, float deviceDepth)
+            {
+                #if defined(UNITY_STEREO_INSTANCING_ENABLED) || defined(UNITY_STEREO_MULTIVIEW_ENABLED)
+                    float4 mirrorDepth = _BasisGIMirrorDepth[unity_StereoEyeIndex];
+                #else
+                    float4 mirrorDepth = _BasisGIMirrorDepth[0];
+                #endif
+                float linearDepth = LinearEyeDepth(deviceDepth, _ZBufferParams);
+                UNITY_BRANCH
+                if (any(mirrorDepth != 0.0))
+                {
+                    float2 positionNDC = (float2(coord) + 0.5) * _BasisGIRtFullSize.zw;
+                    linearDepth = rcp(max(dot(mirrorDepth, ComputeClipSpacePosition(positionNDC, deviceDepth)), rcp(_ProjectionParams.z)));
+                }
+                return linearDepth;
+            }
+
             FragOutput Frag(Varyings input)
             {
                 UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
@@ -66,13 +85,13 @@ Shader "Hidden/Basis/GlobalIlluminationRT"
                 UNITY_BRANCH
                 if (_BasisGIRtScale > 1)
                 {
-                    float bestLinear = IsSky(bestDepth) ? 1e30 : LinearEyeDepth(bestDepth, _ZBufferParams);
+                    float bestLinear = IsSky(bestDepth) ? 1e30 : LinearDepth(baseCoord, bestDepth);
                     UNITY_UNROLL
                     for (int tap = 1; tap < 4; ++tap)
                     {
                         int2 coord = baseCoord + int2(tap & 1, tap >> 1);
                         float depth = LoadDeviceDepth(coord);
-                        float linearDepth = IsSky(depth) ? 1e30 : LinearEyeDepth(depth, _ZBufferParams);
+                        float linearDepth = IsSky(depth) ? 1e30 : LinearDepth(coord, depth);
                         if (linearDepth < bestLinear)
                         {
                             bestLinear = linearDepth;
@@ -91,17 +110,17 @@ Shader "Hidden/Basis/GlobalIlluminationRT"
                 }
 
                 float3 positionWS = WorldFromCoord(bestCoord, bestDepth);
-                float centreLinear = LinearEyeDepth(bestDepth, _ZBufferParams);
+                float centreLinear = LinearDepth(bestCoord, bestDepth);
 
                 float depthRight = LoadDeviceDepth(bestCoord + int2(1, 0));
                 float depthLeft = LoadDeviceDepth(bestCoord + int2(-1, 0));
                 float depthUp = LoadDeviceDepth(bestCoord + int2(0, 1));
                 float depthDown = LoadDeviceDepth(bestCoord + int2(0, -1));
 
-                float linearRight = LinearEyeDepth(depthRight, _ZBufferParams);
-                float linearLeft = LinearEyeDepth(depthLeft, _ZBufferParams);
-                float linearUp = LinearEyeDepth(depthUp, _ZBufferParams);
-                float linearDown = LinearEyeDepth(depthDown, _ZBufferParams);
+                float linearRight = LinearDepth(bestCoord + int2(1, 0), depthRight);
+                float linearLeft = LinearDepth(bestCoord + int2(-1, 0), depthLeft);
+                float linearUp = LinearDepth(bestCoord + int2(0, 1), depthUp);
+                float linearDown = LinearDepth(bestCoord + int2(0, -1), depthDown);
 
                 float3 tangentX = abs(linearRight - centreLinear) < abs(linearLeft - centreLinear)
                     ? WorldFromCoord(bestCoord + int2(1, 0), depthRight) - positionWS

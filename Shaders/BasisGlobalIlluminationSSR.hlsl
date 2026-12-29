@@ -205,7 +205,7 @@ float4 BasisGISSRTrace(float2 uv, float2 positionSS, out float hitDistance)
 
     // BASISGI_FADE_DISTANCE holds the SPECULAR fade distance here - the reflection pass fills the shared
     // constants with its own reach and fade, see SpecularPass.FillConstants.
-    float eyeDepth = BasisGILinearEyeDepth(rawDepth);
+    float eyeDepth = BasisGILinearEyeDepth(rawDepth, uv);
     float fade = BasisGIDistanceFade(eyeDepth);
     if (fade <= 0.0) { return float4(0.0, 0.0, 0.0, 0.0); }
 
@@ -337,7 +337,7 @@ float4 BasisGISSRTrace(float2 uv, float2 positionSS, out float hitDistance)
             if (towardLength > 1e-5)
             {
                 float2 stepUv = towardExit / towardLength * _BasisGITracedTexelSize.xy;
-                float hitEye = BasisGILinearEyeDepth(hitRaw);
+                float hitEye = BasisGILinearEyeDepth(hitRaw, hit.uv);
                 float band = 4.0 * BasisGIThicknessAt(hitEye);
                 float extentOne = BasisGISampleTracedDepth(hit.uv + stepUv).r - hitEye < band ? 1.0 : 0.0;
                 float extentTwo = BasisGISampleTracedDepth(hit.uv + stepUv * 2.0).r - hitEye < band ? 1.0 : 0.0;

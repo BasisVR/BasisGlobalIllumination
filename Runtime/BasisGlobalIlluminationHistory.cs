@@ -121,6 +121,16 @@ public sealed partial class BasisGlobalIlluminationHistory
     }
 
     /// <summary>
+    /// The same question for a mirror, which changes how often it draws as the player walks. Judged by its last
+    /// cadence every such change would drop the reflections for one picture. The stored matrices carry its own
+    /// movement over any gap, so only the ceiling counts.
+    /// </summary>
+    public bool PriorColorRecent(int frame)
+    {
+        return PriorColorAllocated && LastPriorColorFrame >= 0 && frame - LastPriorColorFrame <= MaxGap;
+    }
+
+    /// <summary>
     /// Stamps this render and records how far it was from the one before it.
     ///
     /// A SECOND render of the same camera inside one frame is not a cadence sample and is deliberately not
@@ -201,6 +211,12 @@ public sealed partial class BasisGlobalIlluminationHistory
     /// has a store of its own that holds one texel and leaves the camera's alone.
     /// </summary>
     public static Key PhotoKey(Camera camera) => new Key(camera != null ? camera.GetEntityId() : default, -1);
+
+    /// <summary>
+    /// The screen space trace gives the same answer for the same picture, so a mirror accumulates nothing and binds
+    /// one texel here. The colour it reflects stays in the store of <see cref="ComputeKey"/>.
+    /// </summary>
+    public static Key MirrorKey(Camera camera) => new Key(camera != null ? camera.GetEntityId() : default, -2);
 
     public static BasisGlobalIlluminationHistory Get(Key key)
     {

@@ -45,7 +45,7 @@ float4 DrawnFrag(DrawnVaryings input, bool front : SV_IsFrontFace) : SV_Target
     UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
     float2 uv = input.positionCS.xy * _BasisGIDrawnTexelSize.xy;
     float sceneEye = BasisGISampleEyeDepth(uv);
-    float fragmentEye = BasisGILinearEyeDepth(input.positionCS.z);
+    float fragmentEye = BasisGILinearEyeDepth(input.positionCS.z, uv);
     if (abs(fragmentEye - sceneEye) > sceneEye * 0.002 + 0.003 + fwidth(fragmentEye)) { discard; }
     if (_BasisGILightmapMaskForce >= 0.0) { return float4(0.0, 0.0, 0.0, saturate(_BasisGILightmapMaskForce)); }
 #if defined(LIGHTMAP_ON)

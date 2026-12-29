@@ -14,6 +14,9 @@
 
 #define BASISGI_EPSILON 1e-5
 
+/// One over the view depth as four factors of the clip space position, per eye. Zero for every camera but a mirror.
+float4 _BasisGIMirrorDepth[2];
+
 /// <summary>
 /// Eye depth from a raw depth sample.
 ///
@@ -21,9 +24,22 @@
 /// is the single most repeated line in the effect - every march step, every refine step, every filter tap -
 /// and the lerp form pays for the reciprocal AND the far/near interpolation on every one of them. The
 /// branch is on a uniform, so it is perfectly coherent across the whole draw and costs nothing to take.
+///
+/// The uv is for mirrors: their near plane is tilted onto the glass, so the depth behind a raw value also
+/// depends on where on the screen it was read, and _ZBufferParams does not describe it at all.
 /// </summary>
-float BasisGILinearEyeDepth(float rawDepth)
+float BasisGILinearEyeDepth(float rawDepth, float2 uv)
 {
+#if defined(UNITY_STEREO_INSTANCING_ENABLED) || defined(UNITY_STEREO_MULTIVIEW_ENABLED)
+    float4 mirrorDepth = _BasisGIMirrorDepth[unity_StereoEyeIndex];
+#else
+    float4 mirrorDepth = _BasisGIMirrorDepth[0];
+#endif
+    UNITY_BRANCH
+    if (any(mirrorDepth != 0.0))
+    {
+        return rcp(max(dot(mirrorDepth, ComputeClipSpacePosition(uv, rawDepth)), rcp(_ProjectionParams.z)));
+    }
     UNITY_BRANCH
     if (unity_OrthoParams.w < 0.5) { return LinearEyeDepth(rawDepth, _ZBufferParams); }
 #if UNITY_REVERSED_Z
@@ -40,7 +56,7 @@ float BasisGISampleRawDepth(float2 uv)
 
 float BasisGISampleEyeDepth(float2 uv)
 {
-    return BasisGILinearEyeDepth(BasisGISampleRawDepth(uv));
+    return BasisGILinearEyeDepth(BasisGISampleRawDepth(uv), uv);
 }
 
 bool BasisGIIsSky(float rawDepth)

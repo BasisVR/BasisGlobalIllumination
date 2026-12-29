@@ -170,6 +170,7 @@ public sealed partial class BasisGlobalIlluminationPass
 
             BasisGlobalIlluminationSettings settings = BasisGlobalIlluminationSettings.Current;
             if (!settings.SpecularActive()) { return; }
+            BindMirrorDepth(cameraData);
 
             Camera camera = cameraData.camera;
             int frame = Time.renderedFrameCount + FrameOffset;
@@ -199,10 +200,13 @@ public sealed partial class BasisGlobalIlluminationPass
 
             // Reflections keep their own accumulation, indexed the same way the diffuse one is, so a mirror
             // and the player's eye do not pour their reflections into each other's history.
-            BasisGlobalIlluminationHistory.Key historyKey = photo ? BasisGlobalIlluminationHistory.PhotoKey(camera) : BasisGlobalIlluminationHistory.ComputeKey(camera, cameraData.xr);
+            BasisGlobalIlluminationHistory.Key cameraKey = BasisGlobalIlluminationHistory.ComputeKey(camera, cameraData.xr);
+            bool mirror = screenSpace && BasisGlobalIlluminationFeature.IsMirrorReflection(camera);
+            BasisGlobalIlluminationHistory.Key historyKey = photo ? BasisGlobalIlluminationHistory.PhotoKey(camera) : mirror ? BasisGlobalIlluminationHistory.MirrorKey(camera) : cameraKey;
             BasisGlobalIlluminationHistory history = BasisGlobalIlluminationHistory.Get(historyKey);
-            history.EnsureAllocated(descriptor, photo ? 1 : tracedWidth, photo ? 1 : tracedHeight, true);
-            bool temporal = settings.specularTemporal && !photo;
+            BasisGlobalIlluminationHistory colorHistory = mirror ? BasisGlobalIlluminationHistory.Get(cameraKey) : history;
+            history.EnsureAllocated(descriptor, photo || mirror ? 1 : tracedWidth, photo || mirror ? 1 : tracedHeight, true);
+            bool temporal = settings.specularTemporal && !photo && !mirror;
             bool resetHistory = camera != null && camera.TryGetComponent(out UniversalAdditionalCameraData additionalCameraData) && additionalCameraData.resetHistory;
             bool contiguous = history.SpecularContiguous(frame) && !resetHistory;
             bool historyValid = temporal && history.SpecularValid && contiguous;
@@ -258,7 +262,7 @@ public sealed partial class BasisGlobalIlluminationPass
 
             if (screenSpace)
             {
-                RecordScreenSpaceReflection(renderGraph, resourceData, settings, history, traced, normals,tracedWidth, tracedHeight, divisor, descriptor, frame, sky, out tracedDepth, out hitDistance);
+                RecordScreenSpaceReflection(renderGraph, resourceData, settings, colorHistory, mirror, traced, normals,tracedWidth, tracedHeight, divisor, descriptor, frame, sky, out tracedDepth, out hitDistance);
             }
             else
             {
@@ -402,7 +406,7 @@ public sealed partial class BasisGlobalIlluminationPass
         /// one. Both builds together are two small reductions; fold them when that pass next changes shape.
         /// </summary>
         private void RecordScreenSpaceReflection(RenderGraph renderGraph, UniversalResourceData resourceData,
-            BasisGlobalIlluminationSettings settings, BasisGlobalIlluminationHistory history, TextureHandle traced,
+            BasisGlobalIlluminationSettings settings, BasisGlobalIlluminationHistory history, bool mirror, TextureHandle traced,
             TextureHandle normals, int tracedWidth, int tracedHeight, int divisor, in RenderTextureDescriptor descriptor,
             int frame, in BasisGlobalIlluminationRayTracer.SkyBinding sky, out TextureHandle tracedDepth, out TextureHandle hitDistance)
         {
@@ -433,7 +437,7 @@ public sealed partial class BasisGlobalIlluminationPass
             // after reflections switch on, after a resize, and after a camera gap all read invalid, and the
             // trace answers with the fallback until the capture pass has run - which is the reflection probe
             // behaviour the shader had anyway, arrived at honestly.
-            bool priorValid = history.PriorColorContiguous(frame) && history.PriorColor != null;
+            bool priorValid = (mirror ? history.PriorColorRecent(frame) : history.PriorColorContiguous(frame)) && history.PriorColor != null;
             TextureHandle prior = priorValid ? renderGraph.ImportTexture(history.PriorColor) : TextureHandle.nullHandle;
 
             using (IRasterRenderGraphBuilder builder = renderGraph.AddRasterRenderPass("Basis GI SSR Trace", out PassData passData, samplerTrace))

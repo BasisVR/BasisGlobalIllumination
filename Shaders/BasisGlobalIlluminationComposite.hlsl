@@ -150,7 +150,7 @@ float4 BasisGIUpscale(float2 uv)
     float rawDepth = BasisGISampleRawDepth(uv);
     bool isSky = BasisGIIsSky(rawDepth);
     float4 low, high;
-    float4 current = BasisGIUpsample(uv, rawDepth, BasisGILinearEyeDepth(rawDepth), isSky, low, high);
+    float4 current = BasisGIUpsample(uv, rawDepth, BasisGILinearEyeDepth(rawDepth, uv), isSky, low, high);
     if (isSky) { return float4(0.0, 0.0, 0.0, 1.0); }
     float2 previousUv = uv - SAMPLE_TEXTURE2D_X_LOD(_BasisGIMotion, sampler_PointClamp, UnityStereoTransformScreenSpaceTex(uv), 0).xy;
     if (_BasisGIHistoryValid < 0.5 || any(previousUv <= 0.0) || any(previousUv >= 1.0)) { return current; }
@@ -171,7 +171,7 @@ void BasisGIResolve(float2 uv, out float3 indirect, out float obscurance, out fl
 {
     rawDepth = BasisGISampleRawDepth(uv);
     bool isSky = BasisGIIsSky(rawDepth);
-    float centreEye = BasisGILinearEyeDepth(rawDepth);
+    float centreEye = BasisGILinearEyeDepth(rawDepth, uv);
 
     float4 traced = BasisGIUpsample(uv, rawDepth, centreEye, isSky);
     indirect = max(0.0, traced.rgb);
@@ -223,7 +223,7 @@ float4 BasisGISpecularResolve(float2 uv)
     // upsample opens on two screen space derivatives, and a quad where some lanes returned early takes them
     // across whatever those lanes left behind - so every pixel along a sky silhouette gets its plane weights
     // from a gradient that was never computed. The upsample returns immediately for sky anyway.
-    float4 traced = BasisGIUpsample(uv, rawDepth, BasisGILinearEyeDepth(rawDepth), isSky);
+    float4 traced = BasisGIUpsample(uv, rawDepth, BasisGILinearEyeDepth(rawDepth, uv), isSky);
     if (isSky) { return float4(0.0, 0.0, 0.0, 0.0); }
     return float4(max(0.0, traced.rgb), saturate(traced.a));
 }

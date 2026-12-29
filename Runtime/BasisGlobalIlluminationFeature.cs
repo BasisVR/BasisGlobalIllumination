@@ -124,6 +124,7 @@ public sealed partial class BasisGlobalIlluminationFeature : ScriptableRendererF
 
         BasisGlobalIlluminationSettings settings = BasisGlobalIlluminationSettings.Current;
         if (!settings.DiffuseActive()) { return; }
+        if (settings.IsExternal() && !AllowsRayTracing(cameraData.camera)) { return; }
 
         bool wantsNormals = m_NormalsPrepass && settings.normalSource == BasisGlobalIlluminationNormalSource.NormalsTexture;
 
@@ -170,6 +171,33 @@ public sealed partial class BasisGlobalIlluminationFeature : ScriptableRendererF
         return camera != null
             && camera.TryGetComponent(out UniversalAdditionalCameraData data)
             && data.isMirrorReflectionCamera;
+    }
+
+    /// <summary>False only for a mirror that was asked to do without ray tracing. What stands in is the screen space version.</summary>
+    public static bool AllowsRayTracing(Camera camera)
+    {
+        return camera == null
+            || !camera.TryGetComponent(out UniversalAdditionalCameraData data)
+            || !data.isMirrorReflectionCamera
+            || data.mirrorRayTracing;
+    }
+
+    /// <summary>False only for a mirror that was asked to do without ambient occlusion, which global illumination would otherwise bring back.</summary>
+    public static bool AllowsAmbientOcclusion(Camera camera)
+    {
+        return camera == null
+            || !camera.TryGetComponent(out UniversalAdditionalCameraData data)
+            || !data.isMirrorReflectionCamera
+            || data.mirrorAmbientOcclusion;
+    }
+
+    /// <summary>False only for a mirror that was asked to do without screen space and ray traced reflections.</summary>
+    public static bool AllowsReflections(Camera camera)
+    {
+        return camera == null
+            || !camera.TryGetComponent(out UniversalAdditionalCameraData data)
+            || !data.isMirrorReflectionCamera
+            || data.mirrorReflections;
     }
 
     public bool ShouldRender(Camera camera, CameraType cameraType, bool postProcessEnabled)

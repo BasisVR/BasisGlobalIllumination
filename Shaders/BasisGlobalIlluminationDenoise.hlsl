@@ -191,9 +191,10 @@ BasisGINeighbourhood BasisGIGather(float2 uv, float3 centrePosition, float3 cent
                 UNITY_BRANCH
                 if (sampleDepth.g - sampleDepth.r > planeScale * 0.25)
                 {
-                    float anchorRaw = BasisGISampleRawDepth(BasisGITracedAnchorUv(sampleUv));
+                    float2 anchorUv = BasisGITracedAnchorUv(sampleUv);
+                    float anchorRaw = BasisGISampleRawDepth(anchorUv);
                     if (BasisGIIsSky(anchorRaw)) { continue; }
-                    sampleEye = BasisGILinearEyeDepth(anchorRaw);
+                    sampleEye = BasisGILinearEyeDepth(anchorRaw, anchorUv);
                 }
                 plane = BasisGIPlaneDistance(basis, uvOffset, sampleEye);
             }
@@ -227,8 +228,9 @@ BasisGITemporalOutput BasisGITemporal(float2 uv)
 {
     BasisGITemporalOutput output;
 
-    float rawDepth = BasisGISampleRawDepth(BasisGITracedAnchorUv(uv));
-    float eyeDepth = BasisGILinearEyeDepth(rawDepth);
+    float2 depthUv = BasisGITracedAnchorUv(uv);
+    float rawDepth = BasisGISampleRawDepth(depthUv);
+    float eyeDepth = BasisGILinearEyeDepth(rawDepth, depthUv);
     float3 worldPosition = BasisGIWorldPosition(uv, rawDepth);
     // Taken before any early out: screen space derivatives are only meaningful where the whole quad agrees
     // on whether to take them.
@@ -449,8 +451,9 @@ BasisGITemporalOutput BasisGITemporal(float2 uv)
 /// </summary>
 float4 BasisGIBilateralBlur(float2 uv)
 {
-    float centreRaw = BasisGISampleRawDepth(BasisGITracedAnchorUv(uv));
-    float centreEye = BasisGILinearEyeDepth(centreRaw);
+    float2 depthUv = BasisGITracedAnchorUv(uv);
+    float centreRaw = BasisGISampleRawDepth(depthUv);
+    float centreEye = BasisGILinearEyeDepth(centreRaw, depthUv);
     float3 centrePosition = BasisGIWorldPosition(uv, centreRaw);
     // Taken before any branch: screen space derivatives are only meaningful where the whole quad agrees.
     float3 centreNormal = BasisGITracedPlaneNormal(uv, centrePosition, centreRaw, centreEye);
@@ -546,7 +549,7 @@ float3 BasisGIBounceCopy(float2 uv)
     float rawDepth = BasisGISampleRawDepth(uv);
     if (BasisGIIsSky(rawDepth) || _BasisGIHistoryValid < 0.5) { return colour; }
 
-    float eyeDepth = BasisGILinearEyeDepth(rawDepth);
+    float eyeDepth = BasisGILinearEyeDepth(rawDepth, uv);
     float2 previousUv;
     if (!BasisGIReprojectMatrix(BasisGIWorldPosition(uv, rawDepth), previousUv)) { return colour; }
 

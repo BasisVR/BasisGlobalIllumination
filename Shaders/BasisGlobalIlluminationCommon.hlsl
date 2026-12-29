@@ -241,11 +241,11 @@ float3 BasisGIReconstructNormal(float2 uv, float3 viewPosition, float rawDepth)
     float depthUp = BasisGISampleRawDepth(uvUp);
     float depthDown = BasisGISampleRawDepth(uvDown);
 
-    float eye = BasisGILinearEyeDepth(rawDepth);
-    float diffRight = abs(BasisGILinearEyeDepth(depthRight) - eye);
-    float diffLeft = abs(BasisGILinearEyeDepth(depthLeft) - eye);
-    float diffUp = abs(BasisGILinearEyeDepth(depthUp) - eye);
-    float diffDown = abs(BasisGILinearEyeDepth(depthDown) - eye);
+    float eye = BasisGILinearEyeDepth(rawDepth, uv);
+    float diffRight = abs(BasisGILinearEyeDepth(depthRight, uvRight) - eye);
+    float diffLeft = abs(BasisGILinearEyeDepth(depthLeft, uvLeft) - eye);
+    float diffUp = abs(BasisGILinearEyeDepth(depthUp, uvUp) - eye);
+    float diffDown = abs(BasisGILinearEyeDepth(depthDown, uvDown) - eye);
 
     // Pick the side FIRST, then reconstruct it. A ternary between two BasisGIViewPosition calls looks
     // like a choice but is not one: HLSL evaluates both arms, so four positions were being unprojected

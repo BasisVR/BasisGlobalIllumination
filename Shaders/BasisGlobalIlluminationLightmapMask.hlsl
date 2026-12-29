@@ -46,7 +46,7 @@ float MaskFrag(MaskVaryings input) : SV_Target
     // covers the traced texel holding a different full resolution texel than the one sampled here.
     float2 uv = input.positionCS.xy * _BasisGITracedTexelSize.xy;
     float sceneEye = BasisGISampleEyeDepth(uv);
-    float fragmentEye = BasisGILinearEyeDepth(input.positionCS.z);
+    float fragmentEye = BasisGILinearEyeDepth(input.positionCS.z, uv);
     if (fragmentEye > sceneEye * 1.02 + 0.02) { discard; }
     if (_BasisGILightmapMaskForce >= 0.0) { return saturate(_BasisGILightmapMaskForce); }
 #if defined(LIGHTMAP_ON)

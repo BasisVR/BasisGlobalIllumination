@@ -69,9 +69,9 @@ public sealed partial class BasisReflectionFeature : ScriptableRendererFeature
         if (!ShouldRender(cameraData.camera, cameraData.cameraType, cameraData.postProcessEnabled)) { return; }
 
         BasisGlobalIlluminationSettings settings = BasisGlobalIlluminationSettings.Current;
-        if (!settings.SpecularActive()) { return; }
+        if (!settings.SpecularActive() || !BasisGlobalIlluminationFeature.AllowsReflections(cameraData.camera)) { return; }
 
-        bool rayTracingAvailable = RayTracingAvailable;
+        bool rayTracingAvailable = RayTracingAvailable && BasisGlobalIlluminationFeature.AllowsRayTracing(cameraData.camera);
         bool wantsNormals = m_NormalsPrepass && settings.normalSource == BasisGlobalIlluminationNormalSource.NormalsTexture;
 
         // Reflections have to be published before the opaque draws that consume them, so they are a separate

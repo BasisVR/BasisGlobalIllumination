@@ -261,7 +261,7 @@ BasisGIRCSegment BasisGIRCMarch(float3 originWS, float3 directionWS, float start
         if (fine)
         {
             float fineRaw = BasisGISampleRawDepth(uv);
-            depth = BasisGIIsSky(fineRaw) ? float2(0.0, 0.0) : BasisGILinearEyeDepth(fineRaw).xx;
+            depth = BasisGIIsSky(fineRaw) ? float2(0.0, 0.0) : BasisGILinearEyeDepth(fineRaw, uv).xx;
         }
         else { depth = BasisGIRCLoadDepth(level, uv); }
         float distanceAlong = (along * invLast / max(BASISGI_EPSILON, invEye));
@@ -530,7 +530,7 @@ BasisGIRCGatherOutput BasisGIRCGather(float2 traceUv, float2 positionSS)
     float rawDepth = BasisGISampleRawDepth(uv);
     if (BasisGIIsSky(rawDepth)) { return output; }
 
-    float eyeDepth = BasisGILinearEyeDepth(rawDepth);
+    float eyeDepth = BasisGILinearEyeDepth(rawDepth, uv);
     float fade = BasisGIDistanceFade(eyeDepth);
     float3 viewPosition = BasisGIViewPosition(uv, rawDepth);
     float3 worldPosition = BasisGIWorldPosition(uv, rawDepth);
