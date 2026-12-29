@@ -90,22 +90,53 @@ namespace Basis.BasisUI
             return labels;
         }
 
+        /// <summary>The line under a row's name. A framework from before it had one shows the tooltip alone.</summary>
+        private static void Describe(PanelComponent row, string key)
+        {
+            if (BasisLocalization.TryGet(key, out string line))
+            {
+                row.Descriptor.SetDescription(line);
+            }
+        }
+
+        /// <summary>The card for the rows of a section that also holds a fold, so that the fold stands below the card and not in it.</summary>
+        private static PanelElementDescriptor AddCard(PanelElementDescriptor box)
+        {
+            box.SetBackgroundVisible(false);
+            PanelElementDescriptor card = PanelElementDescriptor.CreateNew(PanelElementDescriptor.ElementStyles.Group, box.ContentParent);
+            if (card.Header != null)
+            {
+                card.Header.gameObject.SetActive(false);
+            }
+            return card;
+        }
+
         private static void BuildSection(RectTransform container, RectTransform page)
         {
             PanelSectionToggle giToggle = PanelSectionToggle.CreateNewEntry(container);
-            PanelElementDescriptor giGroup = PanelSectionToggleHelpers.CreateCollapsibleContentGroup(
+            PanelElementDescriptor giBox = PanelSectionToggleHelpers.CreateCollapsibleContentGroup(
                 giToggle,
                 container,
                 BasisLocalization.Get("settings.graphics.gi.title"),
                 showGroupTitle: false);
-            // Assigned with the fold below; declared here because the Unity lighting rows and the
-            // relayout both read it before the fold exists.
-            PanelElementDescriptor giAdvanced = null;
+            PanelElementDescriptor giGroup = AddCard(giBox);
+
+            // The tracing internals live behind their own fold. They are the values that were fixed
+            // constants until an artifact needed explaining, and moving one is how you find out which
+            // of them is responsible - but none of them is a setting anybody should need to touch to
+            // get a good picture, so they do not sit in front of the people who do not.
+            PanelSectionToggle giAdvancedToggle = PanelSectionToggle.CreateNewEntry(giBox.ContentParent);
+            PanelElementDescriptor giAdvanced = PanelSectionToggleHelpers.CreateCollapsibleContentGroup(
+                giAdvancedToggle,
+                giBox.ContentParent,
+                BasisLocalization.TryGet("settings.smoothing.fine", out string fineTuning) ? fineTuning : BasisLocalization.Get("settings.graphics.gi.advanced"),
+                showGroupTitle: false);
 
             PanelToggle toggleGi = PanelToggle.CreateNewEntry(giGroup.ContentParent);
             toggleGi.AssignBinding(BasisSettingsDefaults.UseGlobalIllumination);
-            toggleGi.Descriptor.SetTitle(BasisLocalization.Get("settings.graphics.gi.enable"));
+            toggleGi.Descriptor.SetTitle(BasisLocalization.Get("settings.graphics.gi.title"));
             toggleGi.Descriptor.SetTooltip(BasisLocalization.Get("settings.graphics.gi.enable.tooltip"));
+            Describe(toggleGi, "settings.graphics.gi.enable.line");
             SettingsProviderBottleneckHints.Mark(toggleGi, BasisFrameCostSide.Gpu);
 
             PanelDropdown dropdownGiSolution = PanelDropdown.CreateNewEntry(giGroup.ContentParent);
@@ -122,6 +153,7 @@ namespace Basis.BasisUI
             PanelDropdown dropdownGiMode = PanelDropdown.CreateNewEntry(giGroup.ContentParent);
             dropdownGiMode.Descriptor.SetTitle(BasisLocalization.Get("settings.graphics.gi.mode"));
             dropdownGiMode.Descriptor.SetTooltip(SettingsProvider.WithRayTracingNote(BasisLocalization.Get("settings.graphics.gi.mode.tooltip"), giCanTrace));
+            Describe(dropdownGiMode, "settings.graphics.gi.mode.line");
             SMModuleGlobalIlluminationURP.AssignModeEntries(dropdownGiMode);
             dropdownGiMode.AssignBinding(BasisSettingsDefaults.GlobalIlluminationMode);
             SMModuleGlobalIlluminationURP.ShowRunningMode(dropdownGiMode);
@@ -130,7 +162,7 @@ namespace Basis.BasisUI
             PanelDropdown dropdownGiPathTracerBackend = null;
             if (BasisExternalRayTracer.BackendSelectable)
             {
-                dropdownGiPathTracerBackend = PanelDropdown.CreateNewEntry(giGroup.ContentParent);
+                dropdownGiPathTracerBackend = PanelDropdown.CreateNewEntry(giAdvanced.ContentParent);
                 dropdownGiPathTracerBackend.Descriptor.SetTitle(BasisLocalization.Get("settings.graphics.gi.pathTracerBackend"));
                 dropdownGiPathTracerBackend.Descriptor.SetTooltip(BasisLocalization.Get("settings.graphics.gi.pathTracerBackend.tooltip"));
                 dropdownGiPathTracerBackend.AssignLocalizedEntries(
@@ -147,7 +179,7 @@ namespace Basis.BasisUI
                 foreach (string gpu in BasisExternalRayTracer.Adapters) { gpuEntries.Add(gpu); gpuLabels.Add(gpu); }
                 string savedGpu = BasisSettingsDefaults.GlobalIlluminationPathTracerGpu.RawValue;
                 if (!string.IsNullOrEmpty(savedGpu) && !gpuEntries.Contains(savedGpu)) { gpuEntries.Add(savedGpu); gpuLabels.Add(savedGpu); }
-                dropdownGiPathTracerGpu = PanelDropdown.CreateNewEntry(giGroup.ContentParent);
+                dropdownGiPathTracerGpu = PanelDropdown.CreateNewEntry(giAdvanced.ContentParent);
                 dropdownGiPathTracerGpu.Descriptor.SetTitle(BasisLocalization.Get("settings.graphics.gi.pathTracerGpu"));
                 dropdownGiPathTracerGpu.Descriptor.SetTooltip(BasisLocalization.Get("settings.graphics.gi.pathTracerGpu.tooltip"));
                 dropdownGiPathTracerGpu.AssignEntries(gpuEntries, gpuLabels);
@@ -157,7 +189,7 @@ namespace Basis.BasisUI
             PanelToggle toggleGiPathTracerInProcess = null;
             if (BasisExternalRayTracer.IsWindows)
             {
-                toggleGiPathTracerInProcess = PanelToggle.CreateNewEntry(giGroup.ContentParent);
+                toggleGiPathTracerInProcess = PanelToggle.CreateNewEntry(giAdvanced.ContentParent);
                 toggleGiPathTracerInProcess.Descriptor.SetTitle(BasisLocalization.Get("settings.graphics.gi.pathTracerInProcess"));
                 toggleGiPathTracerInProcess.Descriptor.SetTooltip(BasisLocalization.Get("settings.graphics.gi.pathTracerInProcess.tooltip"));
                 toggleGiPathTracerInProcess.AssignBinding(BasisSettingsDefaults.GlobalIlluminationPathTracerInProcess);
@@ -193,7 +225,7 @@ namespace Basis.BasisUI
             toggleGiWorldSpace.Descriptor.SetTooltip(BasisLocalization.Get("settings.graphics.gi.worldSpace.tooltip"));
             SettingsProviderBottleneckHints.Mark(toggleGiWorldSpace, BasisFrameCostSide.Gpu);
 
-            PanelDropdown dropdownGiLayers = PanelDropdown.CreateNewEntry(giGroup.ContentParent);
+            PanelDropdown dropdownGiLayers = PanelDropdown.CreateNewEntry(giAdvanced.ContentParent);
             dropdownGiLayers.Descriptor.SetTitle(BasisLocalization.Get("settings.graphics.gi.layers"));
             dropdownGiLayers.Descriptor.SetTooltip(BasisLocalization.Get("settings.graphics.gi.layers.tooltip"));
             dropdownGiLayers.AssignLocalizedEntries(
@@ -202,7 +234,7 @@ namespace Basis.BasisUI
             dropdownGiLayers.AssignBinding(BasisSettingsDefaults.GlobalIlluminationLayers);
             SettingsProviderBottleneckHints.Mark(dropdownGiLayers, BasisFrameCostSide.Gpu);
 
-            PanelDropdown dropdownGiSkinned = PanelDropdown.CreateNewEntry(giGroup.ContentParent);
+            PanelDropdown dropdownGiSkinned = PanelDropdown.CreateNewEntry(giAdvanced.ContentParent);
             dropdownGiSkinned.Descriptor.SetTitle(BasisLocalization.Get("settings.graphics.gi.skinned"));
             dropdownGiSkinned.Descriptor.SetTooltip(BasisLocalization.Get("settings.graphics.gi.skinned.tooltip"));
             dropdownGiSkinned.AssignLocalizedEntries(
@@ -214,6 +246,7 @@ namespace Basis.BasisUI
             PanelDropdown dropdownGiQuality = PanelDropdown.CreateNewEntry(giGroup.ContentParent);
             dropdownGiQuality.Descriptor.SetTitle(BasisLocalization.Get("settings.graphics.gi.quality"));
             dropdownGiQuality.Descriptor.SetTooltip(BasisLocalization.Get("settings.graphics.gi.quality.tooltip"));
+            Describe(dropdownGiQuality, "settings.graphics.gi.quality.line");
             dropdownGiQuality.AssignLocalizedEntries(
                 new List<string> { "Low", "Medium", "High", "Ultra" },
                 new List<string> { "settings.graphics.quality.low", "settings.graphics.quality.medium", "settings.graphics.quality.high", "settings.graphics.quality.ultra" });
@@ -223,6 +256,7 @@ namespace Basis.BasisUI
             PanelDropdown dropdownGiResolution = PanelDropdown.CreateNewEntry(giGroup.ContentParent);
             dropdownGiResolution.Descriptor.SetTitle(BasisLocalization.Get("settings.graphics.gi.resolution"));
             dropdownGiResolution.Descriptor.SetTooltip(BasisLocalization.Get("settings.graphics.gi.resolution.tooltip"));
+            Describe(dropdownGiResolution, "settings.graphics.gi.resolution.line");
             dropdownGiResolution.AssignEntries(GiResolutionValues, GiResolutionLabels(false));
             dropdownGiResolution.AssignBinding(BasisSettingsDefaults.GlobalIlluminationResolution);
             SettingsProviderBottleneckHints.Mark(dropdownGiResolution, BasisFrameCostSide.Gpu);
@@ -236,18 +270,9 @@ namespace Basis.BasisUI
                     false, 2, ValueDisplayMode.Raw),
                 BasisSettingsDefaults.GlobalIlluminationIntensity);
             sliderGiIntensity.Descriptor.SetTooltip(BasisLocalization.Get("settings.graphics.gi.intensity.tooltip"));
+            Describe(sliderGiIntensity, "settings.graphics.gi.intensity.line");
 
 
-            // The tracing internals live behind their own fold. They are the values that were fixed
-            // constants until an artifact needed explaining, and moving one is how you find out which
-            // of them is responsible - but none of them is a setting anybody should need to touch to
-            // get a good picture, so they do not sit in front of the people who do not.
-            PanelSectionToggle giAdvancedToggle = PanelSectionToggle.CreateNewEntry(giGroup.ContentParent);
-            giAdvanced = PanelSectionToggleHelpers.CreateCollapsibleContentGroup(
-                giAdvancedToggle,
-                giGroup.ContentParent,
-                BasisLocalization.Get("settings.graphics.gi.advanced"),
-                showGroupTitle: false);
             PanelSlider sliderGiSaturation = PanelSlider.CreateEntryAndBind(
                 giAdvanced.ContentParent,
                 new PanelSlider.SliderSettings(BasisLocalization.Get("settings.graphics.gi.saturation"),
@@ -494,6 +519,10 @@ namespace Basis.BasisUI
                 bool pathTraced = basis && pathTracedPicked;
                 if (dropdownGiPathTracerBackend != null) { dropdownGiPathTracerBackend.Descriptor.SetActive(pathTracedPicked); }
                 if (dropdownGiPathTracerGpu != null) { dropdownGiPathTracerGpu.Descriptor.SetActive(pathTracedPicked); }
+                if (toggleGiPathTracerInProcess != null)
+                {
+                    toggleGiPathTracerInProcess.Descriptor.SetActive(pathTracedPicked);
+                }
                 dropdownGiPathTracerRays.Descriptor.SetActive(pathTraced);
                 dropdownGiPathTracerAvatarRays.Descriptor.SetActive(pathTraced);
                 toggleGiPathTracerRestir.Descriptor.SetActive(pathTraced);
@@ -532,7 +561,7 @@ namespace Basis.BasisUI
 
                 // The fold itself goes with the effect, so turning global illumination off does not
                 // leave a section header standing over nothing.
-                giAdvancedToggle.Descriptor.SetActive(basis);
+                PanelSectionToggleHelpers.SetSectionVisible(giAdvancedToggle, giAdvanced, basis);
 
                 // Obscurance radius, fade distance and the firefly ceiling are read by both traces.
                 sliderGiObscuranceRadius.Descriptor.SetActive(basis);
@@ -546,12 +575,12 @@ namespace Basis.BasisUI
                 sliderGiBounceThreshold.Descriptor.SetActive(rayTraced);
             }
 
-            // Innermost open card first: from the Advanced fold when it is showing, so a row toggled
-            // inside it resizes the fold, then giGroup, then the page.
-            void RebuildGiLayout() =>
-                PanelElementDescriptor.RebuildLayoutChain(
-                    giAdvanced != null && giAdvanced.gameObject.activeInHierarchy ? giAdvanced.ContentParent : giGroup.ContentParent,
-                    container);
+            // The card first, then from the innermost open box up to the page.
+            void RebuildGiLayout()
+            {
+                PanelElementDescriptor.RebuildLayoutChain(giGroup.ContentParent, giGroup.rectTransform);
+                PanelElementDescriptor.RebuildLayoutChain(giAdvanced.gameObject.activeInHierarchy ? giAdvanced.ContentParent : giBox.ContentParent, page);
+            }
 
             SetGiRowsActive(toggleGi.Value);
             dropdownGiMode.OnValueChanged += (_) =>
@@ -595,7 +624,7 @@ namespace Basis.BasisUI
                 toggleGi.SetInteractable(false, BasisLocalization.Get("settings.graphics.gi.unsupported"));
             }
 
-            PanelSectionToggleHelpers.FinalizeCollapsibleGroup(giToggle, giGroup, false,
+            PanelSectionToggleHelpers.FinalizeCollapsibleGroup(giToggle, giBox, false,
                 _ => RebuildGiLayout());
         }
 
@@ -612,12 +641,14 @@ namespace Basis.BasisUI
             toggleWorldReflections.AssignBinding(BasisSettingsDefaults.GlobalIlluminationWorldReflections);
             toggleWorldReflections.Descriptor.SetTitle(BasisLocalization.Get("settings.graphics.reflections.world"));
             toggleWorldReflections.Descriptor.SetTooltip(BasisLocalization.Get("settings.graphics.reflections.world.tooltip"));
+            Describe(toggleWorldReflections, "settings.graphics.reflections.world.line");
             SettingsProviderBottleneckHints.Mark(toggleWorldReflections, BasisFrameCostSide.Gpu);
 
             PanelToggle toggleReflections = PanelToggle.CreateNewEntry(reflectionsGroup.ContentParent);
             toggleReflections.AssignBinding(BasisSettingsDefaults.GlobalIlluminationSpecular);
-            toggleReflections.Descriptor.SetTitle(BasisLocalization.Get("settings.graphics.reflections.enable"));
+            toggleReflections.Descriptor.SetTitle(BasisLocalization.Get("settings.graphics.reflections.title"));
             toggleReflections.Descriptor.SetTooltip(BasisLocalization.Get("settings.graphics.reflections.enable.tooltip"));
+            Describe(toggleReflections, "settings.graphics.reflections.enable.line");
             SettingsProviderBottleneckHints.Mark(toggleReflections, BasisFrameCostSide.Gpu);
 
             PanelDropdown dropdownReflectionsSolution = PanelDropdown.CreateNewEntry(reflectionsGroup.ContentParent);
@@ -632,6 +663,7 @@ namespace Basis.BasisUI
             PanelDropdown dropdownReflectionsMode = PanelDropdown.CreateNewEntry(reflectionsGroup.ContentParent);
             dropdownReflectionsMode.Descriptor.SetTitle(BasisLocalization.Get("settings.graphics.reflections.mode"));
             dropdownReflectionsMode.Descriptor.SetTooltip(SettingsProvider.WithRayTracingNote(BasisLocalization.Get("settings.graphics.reflections.mode.tooltip"), reflectionsCanTrace));
+            Describe(dropdownReflectionsMode, "settings.graphics.reflections.mode.line");
             dropdownReflectionsMode.AssignLocalizedEntries(
                 new List<string> { "Screen Space", "Ray Traced" },
                 new List<string> { "settings.graphics.gi.mode.screenSpace", "settings.graphics.gi.mode.rayTraced" });
@@ -682,7 +714,7 @@ namespace Basis.BasisUI
             void SetReflectionRowsActive(bool val)
             {
                 bool basis = val && !BasisLightingSolutions.PicksUnityReflections(dropdownReflectionsSolution.Value);
-                dropdownReflectionsSolution.Descriptor.SetActive(val);
+                dropdownReflectionsSolution.Descriptor.SetActive(val && BasisLightingSolutions.HasUnityReflections);
                 showUnityReflections(val && !basis);
                 dropdownReflectionsMode.Descriptor.SetActive(basis);
                 sliderReflectionsIntensity.Descriptor.SetActive(basis);
@@ -692,7 +724,7 @@ namespace Basis.BasisUI
             }
 
             void RebuildReflectionsLayout() =>
-                PanelElementDescriptor.RebuildLayoutChain(reflectionsGroup.ContentParent, container);
+                PanelElementDescriptor.RebuildLayoutChain(reflectionsGroup.ContentParent, page);
 
             SetReflectionRowsActive(toggleReflections.Value);
             dropdownReflectionsSolution.OnValueChanged += (_) =>
