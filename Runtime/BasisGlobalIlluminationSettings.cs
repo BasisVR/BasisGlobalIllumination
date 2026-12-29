@@ -138,6 +138,12 @@ public sealed partial class BasisGlobalIlluminationSettings
 
     public BasisGlobalIlluminationQuality quality = BasisGlobalIlluminationQuality.Medium;
     public bool overrideQualityCounts = false;
+
+    /// <summary>
+    /// The rays a photo casts for every pixel, and the most rows one dispatch may cover. Zero outside a photo that
+    /// has them. No light an earlier frame left behind goes into a picture drawn with them.
+    /// </summary>
+    [System.NonSerialized] public int photoRays, photoReflectionRays, photoRows, photoReflectionRows, photoPathRays;
     public int rayCount = 2;
     public int rayMaxSteps = 24;
     public float thickness = 0.35f;
@@ -360,6 +366,8 @@ public sealed partial class BasisGlobalIlluminationSettings
         obscuranceIntensity = other.obscuranceIntensity; obscuranceRadius = other.obscuranceRadius;
         maxRayLength = other.maxRayLength; fadeDistance = other.fadeDistance;
         quality = other.quality; overrideQualityCounts = other.overrideQualityCounts;
+        photoRays = other.photoRays; photoReflectionRays = other.photoReflectionRays; photoRows = other.photoRows;
+        photoReflectionRows = other.photoReflectionRows; photoPathRays = other.photoPathRays;
         rayCount = other.rayCount; rayMaxSteps = other.rayMaxSteps; thickness = other.thickness;
         hierarchicalMarch = other.hierarchicalMarch; jitter = other.jitter; smoothing = other.smoothing;
         wideBlur = other.wideBlur; normalSource = other.normalSource;
@@ -409,8 +417,11 @@ public sealed partial class BasisGlobalIlluminationSettings
 
     public bool IsActive() => DiffuseActive() || SpecularActive();
 
+    public void ClearPhoto() => photoRays = photoReflectionRays = photoRows = photoReflectionRows = photoPathRays = 0;
+
     public int ResolvedRayCount()
     {
+        if (photoRays > 0 && IsRayTraced()) { return photoRays; }
         if (overrideQualityCounts) { return rayCount; }
         switch (quality)
         {

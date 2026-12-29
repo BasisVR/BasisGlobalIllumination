@@ -17,6 +17,7 @@ public sealed partial class BasisGlobalIlluminationPass
     internal static readonly int idSpecHitDistanceValid = Shader.PropertyToID("_BasisGISpecHitDistanceValid");
     /// <summary>The screen space reflection trace, appended to the ray stages shader - see that pass block.</summary>
     public const int PassSSRTrace = 2;
+    public const int PhotoSharpRays = 16;
     internal static readonly int idRtSpecularTex = Shader.PropertyToID("_BasisGIRtSpecularTex");
     internal static readonly int idRtSpecular = Shader.PropertyToID("_BasisGIRtSpecular");
     internal static readonly int idRtDiffuseEnabled = Shader.PropertyToID("_BasisGIRtDiffuseEnabled");
@@ -190,18 +191,21 @@ public sealed partial class BasisGlobalIlluminationPass
             TextureHandle normals = screenSpace && UseNormalsTexture && resourceData.cameraNormalsTexture.IsValid() ? resourceData.cameraNormalsTexture : TextureHandle.nullHandle;
 
             RenderTextureDescriptor descriptor = cameraData.cameraTargetDescriptor;
-            int divisor = settings.ResolvedResolutionDivisor();
+            // A photo may trace its light at half the size. A mirror would show that.
+            bool photo = settings.photoReflectionRays > 0 && !screenSpace;
+            int divisor = photo || settings.photoRays > 0 ? 1 : settings.ResolvedResolutionDivisor();
             int tracedWidth = Mathf.Max(1, descriptor.width / divisor);
             int tracedHeight = Mathf.Max(1, descriptor.height / divisor);
 
             // Reflections keep their own accumulation, indexed the same way the diffuse one is, so a mirror
             // and the player's eye do not pour their reflections into each other's history.
-            BasisGlobalIlluminationHistory.Key historyKey = BasisGlobalIlluminationHistory.ComputeKey(camera, cameraData.xr);
+            BasisGlobalIlluminationHistory.Key historyKey = photo ? BasisGlobalIlluminationHistory.PhotoKey(camera) : BasisGlobalIlluminationHistory.ComputeKey(camera, cameraData.xr);
             BasisGlobalIlluminationHistory history = BasisGlobalIlluminationHistory.Get(historyKey);
-            history.EnsureAllocated(descriptor, tracedWidth, tracedHeight, true);
+            history.EnsureAllocated(descriptor, photo ? 1 : tracedWidth, photo ? 1 : tracedHeight, true);
+            bool temporal = settings.specularTemporal && !photo;
             bool resetHistory = camera != null && camera.TryGetComponent(out UniversalAdditionalCameraData additionalCameraData) && additionalCameraData.resetHistory;
             bool contiguous = history.SpecularContiguous(frame) && !resetHistory;
-            bool historyValid = settings.specularTemporal && history.SpecularValid && contiguous;
+            bool historyValid = temporal && history.SpecularValid && contiguous;
 
             ApplyKeywords(settings, screenSpace, normals.IsValid());
             FillConstants(settings, frame);
@@ -262,7 +266,7 @@ public sealed partial class BasisGlobalIlluminationPass
             }
 
             TextureHandle denoiseSource = traced;
-            if (settings.specularTemporal)
+            if (temporal)
             {
                 using (IRasterRenderGraphBuilder builder = renderGraph.AddRasterRenderPass("Basis GI Specular Temporal", out PassData passData, samplerTemporal))
                 {
@@ -308,8 +312,8 @@ public sealed partial class BasisGlobalIlluminationPass
             // Half the taps the diffuse gather uses. A mirror ray is exact, so the only thing left to filter
             // is the light resampling at the hit; blurring past that starts destroying the detail that makes
             // a reflection read as a reflection rather than as a coloured sheen.
-            bool statsValid = settings.specularTemporal;
-            int taps = Mathf.Clamp(Mathf.RoundToInt(settings.smoothing), 0, 4);
+            bool statsValid = temporal;
+            int taps = photo && settings.photoReflectionRays >= PhotoSharpRays ? 0 : Mathf.Clamp(Mathf.RoundToInt(settings.smoothing), 0, 4);
             if (taps > 0)
             {
                 denoiseSource = RecordSpecularBlur(renderGraph, resourceData, denoiseSource, blurA, historyWriteStats, statsValid,
@@ -378,7 +382,7 @@ public sealed partial class BasisGlobalIlluminationPass
 
             StoreViewProjection(cameraData, history.PreviousSpecularViewProjection);
             history.SpecularWrite = history.SpecularRead;
-            history.SpecularValid = settings.specularTemporal;
+            history.SpecularValid = temporal;
             history.RecordSpecularFrame(frame);
             // The diffuse pass prunes too, but a world running reflections with the diffuse gather switched
             // off never reaches that call, and cameras that stopped rendering would keep their accumulation
@@ -570,6 +574,9 @@ public sealed partial class BasisGlobalIlluminationPass
                 data.diffuseEnabled = false;
                 data.specularEnabled = true;
                 data.rayCount = 1;
+                data.specularRays = Mathf.Max(1, settings.photoReflectionRays);
+                data.rows = settings.photoReflectionRows;
+                CountRays((double)tracedWidth * tracedHeight * viewCount * data.specularRays * WorkPerRay(settings, true));
                 data.bounces = specularBounces;
                 data.lightCount = tracer.Lights.Count;
                 data.lightSamples = lightSamples;
@@ -648,7 +655,7 @@ public sealed partial class BasisGlobalIlluminationPass
         {
             constants[0] = new Vector4(1f, 1f, settings.obscuranceIntensity, settings.obscuranceRadius);
             constants[1] = new Vector4(settings.specularRayLength, settings.thickness, settings.jitter, settings.specularFadeDistance);
-            constants[2] = new Vector4(1f, settings.ResolvedRaySteps(), settings.fireflyClamp, 0f);
+            constants[2] = new Vector4(settings.IsSpecularRayTraced() ? Mathf.Max(1, settings.photoReflectionRays) : 1f, settings.ResolvedRaySteps(), settings.fireflyClamp, 0f);
             float temporalResponse = Mathf.Clamp(settings.temporalResponse * SpecularTemporalResponseScale,
                 BasisGlobalIlluminationSettings.TemporalResponseMin, BasisGlobalIlluminationSettings.TemporalResponseMax);
             constants[3] = new Vector4(frame % 64, temporalResponse, settings.depthRejection, settings.emitterIntensity);
@@ -684,7 +691,7 @@ public sealed partial class BasisGlobalIlluminationPass
         private void ApplyKeywords(BasisGlobalIlluminationSettings settings, bool screenSpace, bool normalsValid)
         {
             CoreUtils.SetKeyword(material, "_BASISGI_NEIGHBOURHOOD_CLAMP", settings.neighbourhoodClamp);
-            CoreUtils.SetKeyword(material, "_BASISGI_BILATERAL_UPSAMPLE", settings.bilateralUpsample && settings.ResolvedResolutionDivisor() > 1);
+            CoreUtils.SetKeyword(material, "_BASISGI_BILATERAL_UPSAMPLE", settings.bilateralUpsample && settings.ResolvedResolutionDivisor() > 1 && settings.photoRays <= 0 && settings.photoReflectionRays <= 0);
             if (screenSpace)
             {
                 CoreUtils.SetKeyword(rayStagesMaterial, "_BASISGI_FALLBACK_SKY", settings.fallback == BasisGlobalIlluminationFallback.Sky);

@@ -196,6 +196,12 @@ public sealed partial class BasisGlobalIlluminationHistory
         return new Key(camera != null ? camera.GetEntityId() : default, eye);
     }
 
+    /// <summary>
+    /// A photo with rays enough of its own takes nothing from earlier frames. Its passes still bind these targets, so it
+    /// has a store of its own that holds one texel and leaves the camera's alone.
+    /// </summary>
+    public static Key PhotoKey(Camera camera) => new Key(camera != null ? camera.GetEntityId() : default, -1);
+
     public static BasisGlobalIlluminationHistory Get(Key key)
     {
         if (!stores.TryGetValue(key, out BasisGlobalIlluminationHistory store))

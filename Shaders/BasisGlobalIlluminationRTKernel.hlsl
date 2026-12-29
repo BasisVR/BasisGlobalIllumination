@@ -41,6 +41,9 @@ int _BasisGIRtLightCount;
 int _BasisGIRtLightSamples;
 int _BasisGIRtViewCount;
 int _BasisGIRtFrameIndex;
+// The first row this dispatch covers. A photo is traced in strips.
+int _BasisGIRtFirstRow;
+int _BasisGIRtSpecularRays;
 // Which of the two gathers this dispatch is being asked for. They share the prepass, the acceleration
 // structure, the light list and the sky, so running both costs one dispatch rather than two - but either
 // can be off, because ray traced reflections are usable with screen space diffuse and vice versa.
@@ -560,6 +563,7 @@ float4 BasisGIRtGatherSpecular(UnifiedRT::DispatchInfo dispatchInfo, UnifiedRT::
     float3 toViewer = -normalize(position);
     float4 sum = float4(0.0, 0.0, 0.0, 0.0);
     float3 unsure = float3(0.0, 0.0, 0.0);
+    rays *= (uint)max(1, _BasisGIRtSpecularRays);
 
     UNITY_LOOP
     for (uint k = 0; k < rays; k++)
@@ -585,6 +589,7 @@ float4 BasisGIRtGatherSpecular(UnifiedRT::DispatchInfo dispatchInfo, UnifiedRT::
 void RayGenExecute(UnifiedRT::DispatchInfo dispatchInfo)
 {
     uint3 id = dispatchInfo.dispatchThreadID;
+    id.y += (uint)_BasisGIRtFirstRow;
     if (id.x >= (uint)_BasisGIRtSize.x || id.y >= (uint)_BasisGIRtSize.y || id.z >= (uint)_BasisGIRtViewCount)
     {
         return;

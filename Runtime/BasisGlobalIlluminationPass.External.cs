@@ -119,7 +119,7 @@ public partial class BasisGlobalIlluminationPass
         parameters.width = (uint)tracedWidth;
         parameters.height = (uint)tracedHeight;
         parameters.viewCount = (uint)views;
-        parameters.samples = (uint)(BasisExternalRayTracer.RayCount > 0 ? Mathf.Clamp(BasisExternalRayTracer.RayCount, 1, 64) : Mathf.Clamp(settings.ResolvedRayCount() * 2, 2, 16));
+        parameters.samples = (uint)(settings.photoPathRays > 0 ? Mathf.Clamp(Mathf.Max(settings.photoPathRays, BasisExternalRayTracer.RayCount), 1, 64) : BasisExternalRayTracer.RayCount > 0 ? Mathf.Clamp(BasisExternalRayTracer.RayCount, 1, 64) : Mathf.Clamp(settings.ResolvedRayCount() * 2, 2, 16));
         parameters.bounces = (uint)Mathf.Clamp(settings.ResolvedBounces(), 0, 8) | ((uint)Mathf.Clamp(BasisExternalRayTracer.AvatarRayCount, 0, 64) << 8);
         parameters.maxDistance = Mathf.Max(1f, settings.maxRayLength * 4f);
         parameters.aoRadius = settings.obscuranceRadius;

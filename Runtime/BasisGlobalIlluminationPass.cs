@@ -32,6 +32,7 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
     // one or two rays per pixel is just as sparse as a traced one, and a fixed radius can only choose
     // between smearing a settled image and leaving a sparse one speckled.
     public const int BlurLevels = 3;
+    public const int PhotoBlurRays = 8;
     // The compute backend walks a software BVH instead of ray tracing hardware, so a ray costs orders of
     // magnitude more there. Ceilings rather than a refusal: the mode stays usable on a GPU without DXR, and
     // the frame cost stays somewhere near the rest of the renderer.
@@ -115,7 +116,7 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
         public TextureHandle position, normal, result, specular;
         public Texture skyCube;
         public Vector4 reference, size, trace, bias, options, sky, skyDecode, specularParams;
-        public int rayCount, bounces, lightCount, lightSamples, viewCount, frameIndex;
+        public int rayCount, bounces, lightCount, lightSamples, viewCount, frameIndex, specularRays, rows;
         public Vector4 gazeFocal, gazeBands, gazeEffects;
         // Which halves of the structure this trace may hit. The structure can hold more than this effect
         // asked for - it is shared with ambient occlusion, which answers the same question differently -
@@ -211,7 +212,7 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
     private static readonly int idRtLightCount = Shader.PropertyToID("_BasisGIRtLightCount");
     private static readonly int idRtLightSamples = Shader.PropertyToID("_BasisGIRtLightSamples");
     private static readonly int idRtViewCount = Shader.PropertyToID("_BasisGIRtViewCount");
-    private static readonly int idRtFrameIndex = Shader.PropertyToID("_BasisGIRtFrameIndex");
+    private static readonly int idRtFrameIndex = Shader.PropertyToID("_BasisGIRtFrameIndex"), idRtFirstRow = Shader.PropertyToID("_BasisGIRtFirstRow"), idRtSpecularRays = Shader.PropertyToID("_BasisGIRtSpecularRays");
     private static readonly int idRtTraceMask = Shader.PropertyToID("_BasisGIRtTraceMask");
     private static readonly int idRtSources = Shader.PropertyToID("_BasisGIRtSources");
     private const string RtAccelName = "_BasisGIRtAccel";
@@ -405,12 +406,13 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
         if (camera.cameraType == CameraType.Game && camera.targetTexture == null) { LastSourceSize = new Vector2Int(descriptor.width, descriptor.height); }
 
         int frame = Time.renderedFrameCount + FrameOffset;
-        BasisGlobalIlluminationHistory.Key historyKey = BasisGlobalIlluminationHistory.ComputeKey(camera, cameraData.xr);
+        bool photo = settings.photoRays > 0 && settings.IsRayTraced();
+        BasisGlobalIlluminationHistory.Key historyKey = photo ? BasisGlobalIlluminationHistory.PhotoKey(camera) : BasisGlobalIlluminationHistory.ComputeKey(camera, cameraData.xr);
         BasisGlobalIlluminationHistory history = BasisGlobalIlluminationHistory.Get(historyKey);
         bool resetHistory = camera != null && camera.TryGetComponent(out UniversalAdditionalCameraData additionalCameraData) && additionalCameraData.resetHistory;
         bool contiguous = history.Contiguous(frame) && !resetHistory && history.LightSources == settings.LightSources;
         history.LightSources = settings.LightSources;
-        history.EnsureAllocated(descriptor, tracedWidth, tracedHeight);
+        history.EnsureAllocated(descriptor, photo ? 1 : tracedWidth, photo ? 1 : tracedHeight);
         bool historyValid = settings.temporalFilter && history.Valid && contiguous;
 
         // Requesting Motion is not the same as getting it: a camera type URP renders no motion pass for
@@ -498,7 +500,7 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
         if (!rayTraced) { rayCount = 2; }
         if (rayTraced && BasisGlobalIlluminationRayTracer.Instance.Context.Backend == RayTracingBackend.Compute)
         {
-            rayCount = Mathf.Min(rayCount, ComputeBackendRayCeiling);
+            rayCount = photo ? rayCount : Mathf.Min(rayCount, ComputeBackendRayCeiling);
             bounces = Mathf.Min(bounces, ComputeBackendBounceCeiling);
             lightSamples = Mathf.Min(lightSamples, ComputeBackendLightSampleCeiling);
             ReportComputeBackend(settings);
@@ -632,6 +634,7 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
         if (taps > 0)
         {
             int levels = rayTraced ? (settings.wideBlur ? BlurLevels : BlurLevels - 1) : 1;
+            if (photo && rayTraced) { levels = PhotoBlurLevels(levels, rayCount); }
             for (int level = 0; level < levels; level++)
             {
                 float stride = 1 << level;
@@ -860,6 +863,9 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
             data.diffuseEnabled = true;
             data.specularEnabled = false;
             data.rayCount = rayCount;
+            data.specularRays = 1;
+            data.rows = settings.photoRows;
+            CountRays((double)tracedWidth * tracedHeight * viewCount * rayCount * WorkPerRay(settings, false));
             data.gazeFocal = BasisGazeFoveationState.Focal;
             data.gazeBands = BasisGazeFoveationState.Bands;
             data.gazeEffects = BasisGazeFoveationState.Effects;
@@ -905,6 +911,64 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
             ? $" The ray budget is capped at {ComputeBackendRayCeiling} ray and {ComputeBackendBounceCeiling} bounce per pixel there, so raising Quality will not change the trace."
             : string.Empty;
         Debug.LogWarning($"[BasisGI] Ray traced global illumination is running on the compute backend: this GPU has no hardware ray tracing, so the BVH is walked in a compute shader and costs far more than it would on Direct3D12 or Vulkan.{budget}");
+    }
+
+    /// <summary>One widening of the filter less for every eightfold of the rays a photo has always had.</summary>
+    public static int PhotoBlurLevels(int levels, int rays)
+    {
+        while (levels > 0 && rays >= PhotoBlurRays * 8)
+        {
+            levels--;
+            rays /= 8;
+        }
+        return levels;
+    }
+
+    /// <summary>The rays one ray per pixel turns into: every bounce of it, and what each sends to the lights.</summary>
+    public static int WorkPerRay(BasisGlobalIlluminationSettings settings, bool reflection)
+    {
+        int bounces = reflection ? settings.specularBounces : settings.ResolvedBounces(), lights = settings.ResolvedRayTracedLightSamples();
+        if (BasisGlobalIlluminationRayTracer.Instance?.Context?.Backend == RayTracingBackend.Compute)
+        {
+            bounces = Mathf.Min(bounces, ComputeBackendBounceCeiling);
+            lights = Mathf.Min(lights, ComputeBackendLightSampleCeiling);
+        }
+        return Mathf.Max(1, bounces) * (settings.rayTracedShadows ? 1 + lights : 1);
+    }
+
+    private static double liveRays;
+    private static int liveRaysFrame = -1;
+    private static double lastRays;
+
+    /// <summary>All rays the newest whole frame traced, every camera together.</summary>
+    public static double RaysPerFrame => liveRaysFrame < Time.frameCount ? liveRaysFrame >= Time.frameCount - 2 ? liveRays : 0.0 : lastRays;
+
+    private static void CountRays(double rays)
+    {
+        if (liveRaysFrame != Time.frameCount)
+        {
+            lastRays = liveRaysFrame == Time.frameCount - 1 ? liveRays : 0.0;
+            liveRaysFrame = Time.frameCount;
+            liveRays = 0.0;
+        }
+        liveRays += rays;
+    }
+
+    /// <summary>
+    /// A photo goes out in strips with a fence after each. The fence makes the queue take what came before it as a
+    /// submission of its own, and the driver gives up on a single one that runs too long.
+    /// </summary>
+    private static void DispatchStrips(IRayTracingShader shader, CommandBuffer cmd, BasisGlobalIlluminationRayTracer tracer, int width, int height, int depth, int rows)
+    {
+        rows = rows > 0 ? Mathf.Min(rows, height) : height;
+        GraphicsBuffer scratch = tracer.Context.GetTraceScratch(width, rows, depth);
+        bool fences = rows < height && SystemInfo.supportsGraphicsFence;
+        for (int first = 0; first < height; first += rows)
+        {
+            shader.SetIntParam(cmd, idRtFirstRow, first);
+            shader.Dispatch(cmd, scratch, (uint)width, (uint)Mathf.Min(rows, height - first), (uint)depth);
+            if (fences) { cmd.CreateGraphicsFence(GraphicsFenceType.CPUSynchronisation, SynchronisationStageFlags.AllGPUOperations); }
+        }
     }
 
     private static void ExecuteRayTrace(RayTraceData data, UnsafeGraphContext context)
@@ -961,8 +1025,8 @@ public sealed partial class BasisGlobalIlluminationPass : ScriptableRenderPass
         shader.SetIntParam(cmd, idRtTraceMask, data.traceMask);
         shader.SetIntParam(cmd, idRtSources, data.sources);
 
-        GraphicsBuffer scratch = tracer.Context.GetTraceScratch(data.width, data.height, data.viewCount);
-        shader.Dispatch(cmd, scratch, (uint)data.width, (uint)data.height, (uint)data.viewCount);
+        shader.SetIntParam(cmd, idRtSpecularRays, data.specularRays);
+        DispatchStrips(shader, cmd, tracer, data.width, data.height, data.viewCount, data.rows);
     }
 
     // LightmapSettings.lightmaps copies the array on every read, so the answer is kept for the frame in
